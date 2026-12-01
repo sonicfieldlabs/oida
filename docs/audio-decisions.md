@@ -27,6 +27,32 @@ The decision is kept on the listening event and its record as `audio_route`
 `basic`, and the block says why. `/listening/options` offers `auto` only while the model answers,
 and reports it under `audio_decisions`.
 
+## The owner's switches
+
+`GET` and `PUT /listening/audio-decisions` (`oida/audio-decision-settings/v1`, kept in Oída's data
+folder; changing them needs no restart, and only this computer may change them):
+
+| Switch | Default | What it does |
+| --- | --- | --- |
+| `enabled` | on | Off: nothing is sent to the model; an `auto` listening takes `basic` and says so |
+| `evidence_for_every_listening` | off | On: every listening, whatever its route, is asked too and keeps the answer (`applied: false`) for recursion; its route never changes |
+| `every` | 1 | Ask one listening in this many; the others take `basic` (when `auto`) and say they were not asked |
+
+So the model can choose the route before a listening (`auto`), only inform the re-listening
+(evidence on, fixed routes), be asked now and then (`every`), or be off, without touching the
+presets. `/listening/options` carries the settings with the model's health.
+
+## Which decides what
+
+| | Hears the audio | Where it runs | Good for | Limits |
+| --- | --- | --- | --- | --- |
+| Jev-Tiny (`auto`, evidence) | yes, the excerpt | this computer, about 0.4 s an answer on the GPU | the kind of sound and whether someone speaks, before or beside a listening | CC BY-NC-SA weights; its speech answer is unreliable on near-silent generated audio; it decides from the audio only, never from what was heard before |
+| AKOÚŌ's decider | no: the account and the audio route | this computer, instant, deterministic | the next move by rubric, with the audio's ear where the account is silent | a fixed rubric; it cannot weigh more than the offered moves |
+| The local planner (Qwen) | no: records, the akousmata network around them, the audio route | this computer, seconds | reasoning over what was kept and choosing a mode or a move | admitted only after its decision exercises; slower |
+| TypeSafe's Jev (`provider:typesafe`) | no: a minimised state | an external API with the owner's credential | typed decisions with calibrated options | the state leaves the computer (the audio route is not sent); it costs per call |
+
+Recursion uses whichever decider the session names; the audio route reaches the local ones.
+
 ## In recursion
 
 A circuit's decision context carries the record's view of the decision (`kind`, `confidence`,

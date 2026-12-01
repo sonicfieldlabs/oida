@@ -2,7 +2,11 @@
 
 > **Public alpha · Open research release · Local-first · Open-source · Under active development**
 
-The 0.17.0 release (GitHub, 1 December 2026) reads one listening instruction, in Spanish or
+The 0.18.0 release (GitHub, 1 December 2026) adds audio decisions: an audio decision model on
+this computer (Qwen-Audio-3.1-Jev-Tiny) can hear an excerpt before any model pass and choose its
+AKOÚŌ route, or only inform recursion, under switches the owner sets
+([audio decisions](docs/audio-decisions.md)); and a model pass that falls into a loop now ends there.
+The 0.17.0 release reads one listening instruction, in Spanish or
 English, with the admitted local planner and returns the order a host such as Khipu describes,
 with what it could not place and what it assumed; nothing starts and nothing is kept
 (`POST /reasoning/workspace/direction`). The 0.16.0 release (14 November 2026) lets a circuit
@@ -300,7 +304,7 @@ component for explicit cultivation handoffs.
 | [AKOÚŌ](https://github.com/sonicfieldlabs/akouo) | `akouo-contract 0.13.1` (pinned) / `akouo/v0.10` | Representation routes and complete-file scoped lifecycle beside the existing listening vocabulary and claim boundaries. |
 | [Earworm / Akousma](https://github.com/sonicfieldlabs/earworm) | `akousma 0.11.0` (pinned) / opt-in spec v1.9, listening circuits | Exact representation custody, current shared material uses and returns beside existing audio memory; listening circuits and run memory. |
 | [Akousmata](https://github.com/sonicfieldlabs/akousmata) | Pinned `akousmata 0.10.0` | Embedded library and private inscription reader with comparison, selected export and prepared returns; runs and circuits. |
-| OÍDA gateway | `sonicfield-oida 0.17.0` / `oida/gateway/v0.6` plus `oida/representation-execution/v1` | Versioned primary-text execution and adoption alongside existing REST, MCP, audio and host-perception paths. |
+| OÍDA gateway | `sonicfield-oida 0.18.0` / `oida/gateway/v0.6` plus `oida/representation-execution/v1` | Versioned primary-text execution and adoption alongside existing REST, MCP, audio and host-perception paths. |
 | [GERM](https://github.com/sonicfieldlabs/germ) | Optional owner; no version pinned | Explicit sound, prompt, and lineage handoff when separately installed and enabled; exact environment/owner qualification is separate. |
 | [Algophony](https://github.com/sonicfieldlabs/algophony) | Integration; no version pinned | Batch evaluation can consume the same AKOÚŌ reports and Earworm context. |
 | [ORAM](https://github.com/sonicfieldlabs/oram) | No version pinned | ORAM recordings and exports can be listened and remembered through the normal file surface; no special adapter is required. |

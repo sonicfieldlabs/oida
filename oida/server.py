@@ -728,6 +728,9 @@ def create_app(
     live = LiveManager()
     memory = AkousmataStore()
     covenant_store = CovenantStore(config.data_dir)
+    from oida.audio_decisions import AudioDecisionSettings
+
+    audio_settings = AudioDecisionSettings(config.data_dir / "audio-decisions.json")
     listening_identity_store = ListeningIdentityStore(config.data_dir)
     background = BackgroundRuntime()
     from oida.local_passages import LocalPassages, install_denial_handler, local_passage_router
@@ -2881,7 +2884,7 @@ def create_app(
     def audio_health() -> dict:
         from oida.audio_decisions import health
 
-        return health()
+        return {**health(), "settings": audio_settings.read()}
 
     def _with_auto_route(presets: list[dict], decisions: dict) -> list[dict]:
         """The route the audio chooses, offered beside the fixed ones while its model answers."""
@@ -3225,20 +3228,18 @@ def create_app(
         try:
             checkpoint()
             path = _require_existing_path(req.path)
-            audio_route = None
-            if req.route_preset in {"auto", "auto-speech"}:
-                from oida.audio_decisions import decide_route
-                from oida.stage_timing import stage
+            from oida.audio_decisions import for_listening
+            from oida.stage_timing import stage
 
-                with stage("audio_decision"):
-                    audio_route = decide_route(
-                        path,
-                        allow_speech=req.allow_speech_route or req.route_preset == "auto-speech",
-                    )
-                audio_route["requested"] = req.route_preset
-                preset = route_preset(audio_route["preset"])
-            else:
-                preset = route_preset(req.route_preset)
+            with stage("audio_decision"):
+                audio_route = for_listening(
+                    req.route_preset, path, audio_settings, allow_speech=req.allow_speech_route
+                )
+            preset = route_preset(
+                audio_route["preset"]
+                if audio_route is not None and audio_route.get("applied")
+                else req.route_preset
+            )
             if req.expected_source_sha256:
                 from oida.pass_provenance import audio_fingerprint
 
@@ -5135,6 +5136,19 @@ def create_app(
     @app.get("/reasoning/accounts/{identifier}")
     def retained_account_endpoint(identifier: str):
         return retained_account(identifier)
+
+    @app.get("/listening/audio-decisions")
+    def audio_decisions_get_endpoint() -> dict[str, Any]:
+        return audio_health()
+
+    @app.put("/listening/audio-decisions")
+    def audio_decisions_update_endpoint(body: dict[str, Any], request: Request) -> dict[str, Any]:
+        require_local_admin(request)
+        try:
+            audio_settings.update(body)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return audio_health()
 
     @app.get("/reasoning/budget")
     def reasoning_budget_get_endpoint() -> dict[str, Any]:

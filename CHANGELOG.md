@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.18.0 — 2026-12-01
+
+- The owner switches audio decisions at `/listening/audio-decisions`: on or off, evidence for every
+  listening (the answer informs recursion without changing the route), and one listening in N.
+  No restart; the settings appear in `/listening/options`.
 
 - **Audio decisions** ([docs](docs/audio-decisions.md)): `route_preset: "auto"` asks an audio
   decision model on this computer (Qwen-Audio-3.1-Jev-Tiny, served by `scripts/jev_worker.py` at
