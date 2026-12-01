@@ -151,3 +151,85 @@ def context_view(block) -> dict | None:
     if not isinstance(block, dict) or block.get("contract") != CONTRACT or block.get("status") != "decided":
         return None
     return {key: block.get(key) for key in ("kind", "confidence", "preset", "primary_ear", "model", "evidence_status")}
+
+
+# -- settings --------------------------------------------------------------------------------
+
+SETTINGS_CONTRACT = "oida/audio-decision-settings/v1"
+#: The owner's switches, kept in Oída's data folder. Changing them needs no restart.
+DEFAULT_SETTINGS = {
+    # Off: an `auto` listening takes the general route and no excerpt is sent to the model.
+    "enabled": True,
+    # On: every listening, whatever its route, is asked about too and keeps the answer as evidence
+    # for recursion; only `auto` routes let the answer choose the route.
+    "evidence_for_every_listening": False,
+    # Ask on one listening in this many (1: every one); the others say they were not asked.
+    "every": 1,
+}
+
+
+class AudioDecisionSettings:
+    def __init__(self, path):
+        import threading
+        from pathlib import Path
+
+        self.path = Path(path)
+        self.lock = threading.Lock()
+        self.count = 0
+
+    def read(self) -> dict:
+        try:
+            stored = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            stored = {}
+        value = {**DEFAULT_SETTINGS, **{k: v for k, v in stored.items() if k in DEFAULT_SETTINGS}}
+        return {"contract": SETTINGS_CONTRACT, **value}
+
+    def update(self, changes: dict) -> dict:
+        if not isinstance(changes, dict) or set(changes) - set(DEFAULT_SETTINGS) - {"contract"}:
+            raise ValueError("Settings hold enabled, evidence_for_every_listening and every")
+        for key in ("enabled", "evidence_for_every_listening"):
+            if key in changes and not isinstance(changes[key], bool):
+                raise ValueError(f"{key} is true or false")
+        if "every" in changes and (
+            isinstance(changes["every"], bool) or not isinstance(changes["every"], int) or not 1 <= changes["every"] <= 100
+        ):
+            raise ValueError("every is a whole number from 1 to 100")
+        with self.lock:
+            value = {**self.read(), **{k: v for k, v in changes.items() if k in DEFAULT_SETTINGS}}
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self.path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            temporary.replace(self.path)
+        return value
+
+    def asked(self, every: int) -> bool:
+        """Whether this listening is one of the one-in-`every` that are asked."""
+        with self.lock:
+            self.count += 1
+            return (self.count - 1) % max(1, every) == 0
+
+
+def for_listening(requested: str, path, settings: AudioDecisionSettings, **kwargs) -> dict | None:
+    """The audio decision a listening gets under the owner's settings, or None when it gets none.
+
+    An `auto` route is always answered: decided, or the general route with the reason it was not
+    asked (turned off, or not one of the listenings asked). Another route is asked only when
+    evidence for every listening is on, and its route never changes (`applied: false`)."""
+    current = settings.read()
+    auto = requested in {"auto", "auto-speech"}
+    if not auto and not current["evidence_for_every_listening"]:
+        return None
+    base = {"contract": CONTRACT, "requested": requested, "evidence_status": "inferred", "applied": auto}
+    if not current["enabled"]:
+        if not auto:
+            return None
+        return {**base, "status": "off", "preset": FALLBACK,
+                "reason": "Audio decisions are turned off; the listening is heard generally."}  # fmt: skip
+    if not settings.asked(current["every"]):
+        if not auto:
+            return None
+        return {**base, "status": "not_asked", "preset": FALLBACK,
+                "reason": f"Audio decisions ask one listening in {current['every']}; this one is heard generally."}  # fmt: skip
+    block = decide_route(path, allow_speech=requested == "auto-speech" or kwargs.get("allow_speech", False))
+    return {**block, "requested": requested, "applied": auto}

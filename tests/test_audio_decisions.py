@@ -201,3 +201,51 @@ def test_the_audios_ear_comes_first_when_the_focused_reading_is_checked():
     check = AkouoDecisionProvider().decide(_context(MUSIC, FIELD, heard_listening_modes=["music"]))
     assert check.arguments["layer"] == "corrective" and check.arguments["ear"] == "ecological-posthuman-listening"
     assert "the ear the audio asked for" in check.arguments["reason"]
+
+
+def test_the_owner_turns_audio_decisions_on_off_samples_them_or_keeps_them_as_evidence(monkeypatch, tmp_path):
+    from oida.audio_decisions import AudioDecisionSettings, for_listening
+
+    calls = []
+    monkeypatch.setattr(audio_decisions, "decide_route",
+                        lambda path, *, allow_speech: calls.append(allow_speech) or
+                        {"contract": "oida/audio-route/v1", "status": "decided", "preset": "music", "kind": "music",
+                         "confidence": 0.8, "primary_ear": "musical-aesthetic-listening", "evidence_status": "inferred"})  # fmt: skip
+    settings = AudioDecisionSettings(tmp_path / "audio-decisions.json")
+    assert settings.read()["enabled"] is True and settings.read()["every"] == 1
+    # A fixed route is not asked unless evidence for every listening is on.
+    assert for_listening("basic", "a.wav", settings) is None and calls == []
+    auto = for_listening("auto", "a.wav", settings)
+    assert (auto["preset"], auto["applied"], calls) == ("music", True, [False])
+    assert for_listening("auto-speech", "a.wav", settings)["requested"] == "auto-speech" and calls[-1] is True
+    settings.update({"evidence_for_every_listening": True})
+    evidence = for_listening("field", "a.wav", settings)
+    assert evidence["applied"] is False and evidence["status"] == "decided"
+    # One listening in three is asked; the others say so, and an auto route is heard generally.
+    settings.update({"every": 3})
+    answers = [for_listening("auto", "a.wav", settings)["status"] for _ in range(6)]
+    assert answers.count("decided") == 2 and answers.count("not_asked") == 4
+    settings.update({"enabled": False})
+    off = for_listening("auto", "a.wav", settings)
+    assert (off["status"], off["preset"]) == ("off", "basic")
+    assert for_listening("field", "a.wav", settings) is None
+    for wrong in ({"every": 0}, {"every": True}, {"enabled": "yes"}, {"model": "x"}):
+        with pytest.raises(ValueError):
+            settings.update(wrong)
+
+
+def test_the_settings_are_read_and_changed_through_oida(monkeypatch):
+    from oida.server import create_app
+
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+        "HMM_DATA_DIR": str(Path(tmp) / "oida"), "HMM_AUDIO_DIR": str(Path(tmp) / "audio"),
+        "AKOUSMATA_PATH": str(Path(tmp) / "akousmata"), "AKOUSMATA_WATCHER": "0",
+    }, clear=False):  # fmt: skip
+        client = TestClient(create_app(profile="stub"), base_url="http://127.0.0.1")
+        value = client.get("/listening/audio-decisions").json()
+        assert value["settings"]["contract"] == "oida/audio-decision-settings/v1"
+        changed = client.put("/listening/audio-decisions", json={"evidence_for_every_listening": True, "every": 2})
+        assert changed.status_code == 200, changed.text
+        assert changed.json()["settings"]["every"] == 2
+        assert client.put("/listening/audio-decisions", json={"every": 0}).status_code == 422
+        assert client.get("/listening/options").json()["audio_decisions"]["settings"]["every"] == 2
