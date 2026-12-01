@@ -402,6 +402,12 @@ def _evidence_context(workspace, record_id: str, req: RoutingRequest, settings) 
         # Only a circuit request carries the router's reading, so earlier decisions keep the
         # context digest they were journaled with.
         prepared["akouo_route"] = account_route(items, circuit, generated=req.subject_generated)
+        # What the audio decision model said of this excerpt when it was heard, if it was asked
+        # (the retained event carries its view, oida.audio_decisions.context_view): a record
+        # without it keeps the context it always had.
+        audio = event.get("audio_route")
+        if isinstance(audio, dict):
+            prepared["audio_route"] = dict(audio)
     return prepared
 
 

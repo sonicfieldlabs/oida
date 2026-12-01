@@ -51,12 +51,17 @@ def retained_event(record):
     """No audio paths or fresh measurement claims; canonical record is never written."""
     routes = []
     specialist_observations = []
+    audio_route = None
     from akousma.retained_policy import retained_covenant
     covenant = retained_covenant(record)
     for entry in record.get("listening", {}).values():
         payload = entry.get("payload") or {}
         if not isinstance(payload, dict):
             continue
+        if audio_route is None and isinstance(payload.get("audio_route"), dict):
+            from oida.audio_decisions import context_view
+
+            audio_route = context_view(payload["audio_route"])
         if payload.get('contract') == 'akouo/agent-report/v0.1':
             inherited = []
             for feature in payload.get('features', [])[:40]:
@@ -97,6 +102,8 @@ def retained_event(record):
         covenant=covenant,
         routes=routes[:12],
         specialist_observations=specialist_observations[:12],
+        # Only where the record holds one, so earlier records keep the view they had.
+        **({"audio_route": audio_route} if audio_route else {}),
         aggregate={
             "short_summary": str(record.get("summary") or "Retained listening account")[
                 :6000
