@@ -5,7 +5,7 @@
 - **Audio decisions** ([docs](docs/audio-decisions.md)): `route_preset: "auto"` asks an audio
   decision model on this computer (Qwen-Audio-3.1-Jev-Tiny, served by `scripts/jev_worker.py` at
   `OIDA_AUDIO_DECISIONS_URL`) whether the excerpt holds speech and what it mostly is, and takes
-  the route that fits: voice (only with `allow_speech_route`), music, field, signal (DSP only) or
+  the route that fits: voice (only with `auto-speech`), music, field, signal (DSP only) or
   basic. The decision is kept on the event and the record as `audio_route` (`oida/audio-route/v1`,
   inferred); AKOÚŌ's decider and a local planner read it in a circuit.
 - A model pass whose text falls into a loop ends there instead of running to its token limit; its

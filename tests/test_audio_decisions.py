@@ -123,6 +123,10 @@ def test_an_auto_listening_takes_the_decided_route_and_keeps_the_decision_on_its
         assert result.status_code == 200, result.text
         event = result.json()["listening_event"]
         assert event["audio_route"]["preset"] == "signal" and event["audio_route"]["allow_speech"] is False
+        assert event["audio_route"]["requested"] == "auto"
+        speaking = client.post("/gateway/listen", json={"path": str(path), "route_preset": "auto-speech",
+                                                        "remember": False, "response_mode": "full"}).json()  # fmt: skip
+        assert speaking["listening_event"]["audio_route"]["allow_speech"] is True
         # The decided route ran: measured DSP only, no model pass.
         presets = {r["structured"].get("route_preset") for r in event["routes"]}
         assert presets == {"signal"}
@@ -145,6 +149,15 @@ def test_an_auto_listening_takes_the_decided_route_and_keeps_the_decision_on_its
         options = client.get("/listening/options").json()
         assert options["audio_decisions"]["configured"] is False
         assert "auto" not in [p["id"] for p in options["route_presets"]]
+    monkeypatch.setenv("OIDA_AUDIO_DECISIONS_URL", "http://127.0.0.1:9")
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+        "HMM_DATA_DIR": str(Path(tmp) / "oida"), "HMM_AUDIO_DIR": str(Path(tmp) / "audio"),
+        "AKOUSMATA_PATH": str(Path(tmp) / "akousmata"), "AKOUSMATA_WATCHER": "0",
+    }, clear=False):  # fmt: skip
+        offered = TestClient(create_app(profile="stub"), base_url="http://127.0.0.1").get("/listening/options").json()
+        auto = {p["id"]: p for p in offered["route_presets"] if p["id"].startswith("auto")}
+        # Offered while configured, enabled only while the model answers (here it does not).
+        assert set(auto) == {"auto", "auto-speech"} and not any(p["enabled_by_default"] for p in auto.values())
 
 
 def _context(evidence, audio=None, **circuit):

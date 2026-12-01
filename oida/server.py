@@ -2888,20 +2888,31 @@ def create_app(
         if not decisions.get("configured"):
             return presets
         basic = next((p for p in presets if p.get("id") == "basic"), {})
+        offered = {
+            "auto": (
+                "Auto",
+                "An audio decision model hears the excerpt first and chooses the route: music, "
+                "field, signal for confident noise or tones (no model pass), or basic. Speech is "
+                "heard on the general route, never transcribed.",
+            ),
+            "auto-speech": (
+                "Auto, with speech",
+                "As Auto, and a speaking excerpt takes the voice route, which transcribes it.",
+            ),
+        }
         return [
             *presets,
-            {
-                **basic,
-                "id": "auto",
-                "name": "Auto",
-                "description": (
-                    "An audio decision model hears the excerpt first and chooses the route: voice "
-                    "(only where speech routes are allowed), music, field, signal for confident "
-                    "noise or tones (no model pass), or basic."
-                ),
-                "enabled_by_default": bool(decisions.get("available")),
-                "decided_by": decisions.get("model"),
-            },
+            *(
+                {
+                    **basic,
+                    "id": key,
+                    "name": name,
+                    "description": description,
+                    "enabled_by_default": bool(decisions.get("available")),
+                    "decided_by": decisions.get("model"),
+                }
+                for key, (name, description) in offered.items()
+            ),
         ]
 
     def validate_listening_selection(
@@ -2913,7 +2924,7 @@ def create_app(
     ):
         from harness.types import LISTENING_MODES
 
-        if route_preset_id == "auto":
+        if route_preset_id in {"auto", "auto-speech"}:
             # The route is decided from the audio when it is heard; a model must serve any of
             # them, so the selection is checked as the general route and each decided route's
             # passes run on the model that was checked.
@@ -3215,12 +3226,16 @@ def create_app(
             checkpoint()
             path = _require_existing_path(req.path)
             audio_route = None
-            if req.route_preset == "auto":
+            if req.route_preset in {"auto", "auto-speech"}:
                 from oida.audio_decisions import decide_route
                 from oida.stage_timing import stage
 
                 with stage("audio_decision"):
-                    audio_route = decide_route(path, allow_speech=req.allow_speech_route)
+                    audio_route = decide_route(
+                        path,
+                        allow_speech=req.allow_speech_route or req.route_preset == "auto-speech",
+                    )
+                audio_route["requested"] = req.route_preset
                 preset = route_preset(audio_route["preset"])
             else:
                 preset = route_preset(req.route_preset)

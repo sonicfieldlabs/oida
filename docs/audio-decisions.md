@@ -1,6 +1,6 @@
 # Audio decisions: a route chosen from the audio
 
-`route_preset: "auto"` asks an audio decision model on this computer to hear the excerpt before
+`route_preset: "auto"` (or `"auto-speech"`, which also allows the speech route) asks an audio decision model on this computer to hear the excerpt before
 any model pass, and takes the route its answers point to. The model is
 [Qwen-Audio-3.1-Jev-Tiny](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny): 0.9 billion
 parameters, no text output, three kinds of answer (choose among candidates, the probability that a
@@ -14,8 +14,8 @@ mostly is (music, an environmental or natural scene, speech, noise or static, a 
 
 | The audio | The route |
 | --- | --- |
-| Speech (0.8 or more) and `allow_speech_route` true | `voice` |
-| Speech, speech routes not allowed (the default) | `basic` |
+| Speech (0.8 or more), with `auto-speech` (or `allow_speech_route`) | `voice` |
+| Speech, with `auto` (the default) | `basic`: heard, never transcribed |
 | Music (0.6 or more) | `music` |
 | An environmental or natural scene (0.6 or more) | `field` |
 | Noise, static or a steady tone (0.6 or more) | `signal`: measured DSP facts, no model pass |
