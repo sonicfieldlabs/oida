@@ -46,8 +46,9 @@ def checked_request(value, roots: list[Path]) -> tuple[Path, list[dict]]:
         raise ValueError("audio must be an absolute path")
     # Links are followed first, then the real path must lie under an allowed root.
     full = os.path.realpath(raw)
-    allowed = [os.path.realpath(str(root)) for root in roots]
-    if not any(full == root or full.startswith(root + os.sep) for root in allowed):
+    allowed = [os.path.realpath(str(root)) + os.sep for root in roots]
+    prefix = next((root for root in allowed if full.startswith(root)), None)
+    if prefix is None or not full.startswith(prefix):
         raise ValueError("audio is outside the allowed roots")
     if not os.path.isfile(full) or os.path.getsize(full) > MAX_AUDIO_BYTES:
         raise ValueError("audio must be an existing file of at most 64 MiB")
