@@ -467,6 +467,11 @@ class MpsMossEngine(MossEngine):
                 from transformers import LogitsProcessorList
 
                 generation_kwargs["logits_processor"] = LogitsProcessorList(watchers)
+            looping = None
+            if os.environ.get("OIDA_REPETITION_STOP", "1") != "0":
+                # A plain list: generate() merges it into its own stopping criteria.
+                looping = RepetitionStop(int(inputs["input_ids"].shape[1]))
+                generation_kwargs["stopping_criteria"] = [looping]
             if deadline is not None:
                 remaining = deadline - time.time()
                 if remaining < 1:
@@ -493,6 +498,8 @@ class MpsMossEngine(MossEngine):
             eos = processor.tokenizer.eos_token_id
             if generated and int(new_ids[-1]) == eos:
                 stop = "eos"
+            elif looping is not None and looping.period is not None:
+                stop = "repetition"
             elif generated >= settings.max_new_tokens:
                 stop = "max_new_tokens"
             elif deadline is not None and time.time() >= deadline - 0.25:
@@ -513,6 +520,7 @@ class MpsMossEngine(MossEngine):
                 # Who set the limit: the recipe, or the listening's own ceiling (pass limits).
                 "max_new_tokens_source": settings.limit_source,
                 "stop_reason": stop,
+                **({"repetition_period": looping.period} if stop == "repetition" else {}),
                 "deadline_bound": deadline is not None,
                 **(
                     {"thinking_budget": {"tokens": budget, "source": budget_source,
@@ -763,6 +771,46 @@ class MetalPool:
 ANSWER_RESERVE_TOKENS = 256
 THINK_OPEN = "<think>"
 THINK_CLOSE = "\n</think>\n\n"
+
+
+def repeating_tail(ids: list[int], *, min_tokens: int = 48, max_period: int = 64, min_repeats: int = 3) -> int | None:
+    """The period of a loop the text has fallen into, or None.
+
+    A tail counts as a loop when its last ``period`` tokens repeat back to back at least
+    ``min_repeats`` times and over at least ``min_tokens`` tokens: "a soft hum, a soft hum, a soft
+    hum…" or one line written again and again. A list, a chorus or a measured value said twice does
+    not reach that length."""
+    for period in range(1, max_period + 1):
+        repeats = max(min_repeats, -(-min_tokens // period))
+        span = period * repeats
+        if len(ids) < span:
+            break
+        unit = ids[-period:]
+        if ids[-span:] == unit * repeats:
+            return period
+    return None
+
+
+class RepetitionStop:
+    """End a pass whose text has fallen into a loop, instead of letting it run to its token limit.
+
+    A return that loops is declined by the sanity check afterwards anyway; stopping it early saves
+    the time and keeps every token it wrote. It looks every ``every`` new tokens."""
+
+    def __init__(self, prompt_length: int, *, every: int = 8, **limits):
+        self.prompt_length = prompt_length
+        self.every = every
+        self.limits = limits
+        self.period: int | None = None
+
+    def __call__(self, input_ids, scores, **kwargs):
+        import torch
+
+        new = int(input_ids.shape[1]) - self.prompt_length
+        if self.period is None and new > 0 and new % self.every == 0:
+            tail = input_ids[0, max(self.prompt_length, int(input_ids.shape[1]) - 256) :].tolist()
+            self.period = repeating_tail(tail, **self.limits)
+        return torch.full((input_ids.shape[0],), self.period is not None, dtype=torch.bool, device=input_ids.device)
 
 
 class ThinkingBudget:

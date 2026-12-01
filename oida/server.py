@@ -345,6 +345,9 @@ class ListenEventRequest(PathRequest):
     listening_access: dict[str, Any] | None = None
     spectral_request: dict[str, Any] | None = None
     route_preset: str = "basic"
+    # With route_preset "auto", whether the audio decision may send a speaking excerpt to the
+    # speech route (which transcribes it). Off: speech is heard on the general route.
+    allow_speech_route: bool = False
     enabled_skill_ids: list[str] | None = None
     disabled_skill_ids: list[str] | None = None
     privacy_mode: str = "session"
@@ -1650,6 +1653,12 @@ def create_app(
                         for route in routes
                         if isinstance(route, dict)
                     ],
+                    # The audio decision that chose the route, where one was asked for.
+                    **(
+                        {"audio_route": event["audio_route"]}
+                        if isinstance(event.get("audio_route"), dict)
+                        else {}
+                    ),
                 }
             }
             for lane in event.get("specialist_evidence") or []:
@@ -2869,6 +2878,43 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"analysis": result, "engine": dump_model(engine_result)}
 
+    def audio_health() -> dict:
+        from oida.audio_decisions import health
+
+        return health()
+
+    def _with_auto_route(presets: list[dict], decisions: dict) -> list[dict]:
+        """The route the audio chooses, offered beside the fixed ones while its model answers."""
+        if not decisions.get("configured"):
+            return presets
+        basic = next((p for p in presets if p.get("id") == "basic"), {})
+        offered = {
+            "auto": (
+                "Auto",
+                "An audio decision model hears the excerpt first and chooses the route: music, "
+                "field, signal for confident noise or tones (no model pass), or basic. Speech is "
+                "heard on the general route, never transcribed.",
+            ),
+            "auto-speech": (
+                "Auto, with speech",
+                "As Auto, and a speaking excerpt takes the voice route, which transcribes it.",
+            ),
+        }
+        return [
+            *presets,
+            *(
+                {
+                    **basic,
+                    "id": key,
+                    "name": name,
+                    "description": description,
+                    "enabled_by_default": bool(decisions.get("available")),
+                    "decided_by": decisions.get("model"),
+                }
+                for key, (name, description) in offered.items()
+            ),
+        ]
+
     def validate_listening_selection(
         model_id,
         listening_mode,
@@ -2878,6 +2924,11 @@ def create_app(
     ):
         from harness.types import LISTENING_MODES
 
+        if route_preset_id in {"auto", "auto-speech"}:
+            # The route is decided from the audio when it is heard; a model must serve any of
+            # them, so the selection is checked as the general route and each decided route's
+            # passes run on the model that was checked.
+            route_preset_id = "basic"
         if listening_mode is not None and listening_mode not in LISTENING_MODES:
             raise HTTPException(400, "Unknown AKOÚŌ listening modality")
         if audio_model is not None:
@@ -3110,7 +3161,8 @@ def create_app(
             engine=engine_status(),
             specialist_tasks=specialists.options(),
             compound_routes=compound_listening_routes(),
-            route_presets=akouo_manifest()["route_presets"],
+            route_presets=_with_auto_route(akouo_manifest()["route_presets"], decisions := audio_health()),
+            audio_decisions=decisions,
             controls=available_harness_controls(),
             # A caller may bound a listening's model passes; the ranges a request accepts.
             pass_limits={"max_new_tokens": [16, 4096], "thinking_budget": [0, 4096]},
@@ -3172,8 +3224,21 @@ def create_app(
     ) -> dict[str, object]:
         try:
             checkpoint()
-            preset = route_preset(req.route_preset)
             path = _require_existing_path(req.path)
+            audio_route = None
+            if req.route_preset in {"auto", "auto-speech"}:
+                from oida.audio_decisions import decide_route
+                from oida.stage_timing import stage
+
+                with stage("audio_decision"):
+                    audio_route = decide_route(
+                        path,
+                        allow_speech=req.allow_speech_route or req.route_preset == "auto-speech",
+                    )
+                audio_route["requested"] = req.route_preset
+                preset = route_preset(audio_route["preset"])
+            else:
+                preset = route_preset(req.route_preset)
             if req.expected_source_sha256:
                 from oida.pass_provenance import audio_fingerprint
 
@@ -3481,6 +3546,9 @@ def create_app(
                 ]
             if apparatus_decision is not None:
                 event["apparatus_decision"] = apparatus_decision
+            if audio_route is not None:
+                # What the audio decision model said and the route it chose (typed inferred).
+                event["audio_route"] = audio_route
             song_identity_withheld = None
             if (
                 req.song_id

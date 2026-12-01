@@ -129,6 +129,10 @@ class TextDecisionProvider:
                 question.model_dump(mode="json") for question in questions or []
             ],
         }
+        if isinstance(context.get("audio_route"), dict):
+            # What an audio decision model heard in the excerpt, beside the records (a local
+            # decider only: an external one receives the external state below instead).
+            payload["audio_route"] = context["audio_route"]
         circuit = (context.get("host_context") or {}).get("circuit")
         if circuit:
             # Only a circuit request carries these, so the qualified decision path is unchanged.

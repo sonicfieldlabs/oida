@@ -63,6 +63,8 @@ AUDIBLE_CORRECTIVES = (
     "transductive-media-listening",
 )
 _SPEECH_CONTENT = {"voice", "transcribe"}
+#: Below this an audio decision does not name an ear for the decider (oida.audio_decisions.CONFIDENT).
+AUDIO_CONFIDENT = 0.6
 _RELISTEN = {"relisten", "analyze"}
 _MOVE_ON = {"continue", "switch_source", "branch"}
 
@@ -130,6 +132,10 @@ class AkouoDecisionProvider:
         generate = [c for c in candidates if c.get("action") == "generate"]
         confidence = route.get("confidence") or "undetermined"
         primary, corrective = route.get("primary"), route.get("corrective")
+        # What an audio decision model heard in the excerpt itself, when it was asked: an ear the
+        # account may have missed. Only a confident answer names an ear.
+        audio = context.get("audio_route") if isinstance(context.get("audio_route"), dict) else {}
+        audio_ear = audio.get("primary_ear") if float(audio.get("confidence") or 0) >= AUDIO_CONFIDENT else None
         current_source = circuit.get("source_key")
         used = circuit.get("used") if isinstance(circuit.get("used"), dict) else {}
 
@@ -182,8 +188,14 @@ class AkouoDecisionProvider:
             layer = "focused" if choice in relistens else "general"
             why = "The last return was declined; the same excerpt is tried on another model, or the circuit moves on."
         elif confidence == "undetermined":
-            choice = leave()
-            why = "The account gives the router nothing to route by; the circuit moves on."
+            choice = by_ear(audio_ear)
+            if choice is not None:
+                layer, ear = "focused", audio_ear
+                why = (f"The account gives the router nothing to route by; the audio decision model heard "
+                       f"{audio.get('kind')}, so the excerpt is heard again with {audio_ear}.")  # fmt: skip
+            else:
+                choice = leave()
+                why = "The account gives the router nothing to route by; the circuit moves on."
         elif circuit.get("repeated"):
             choice = leave()
             why = "The account repeats the one before it; another fragment may say more."
@@ -194,15 +206,21 @@ class AkouoDecisionProvider:
             else:
                 # The router's corrective may be an ear no listening route hears (critical-political,
                 # for one); then the first audible corrective takes its place, and the reason says so.
-                for target in (corrective, *AUDIBLE_CORRECTIVES):
+                # The ear the audio itself asked for comes first, when it differs from the account's.
+                targets = tuple(dict.fromkeys(e for e in (audio_ear, corrective, *AUDIBLE_CORRECTIVES) if e))
+                for target in targets:
                     if target == primary:
                         continue
                     choice = by_ear(target)
                     if choice is not None:
                         layer, ear = "corrective", target
-                        why = f"Check the focused reading with the corrective ear, {target}" + (
-                            "." if target == corrective else f", in place of {corrective}, which no offered route hears."
-                        )
+                        if target == audio_ear and target != corrective:
+                            why = (f"Check the focused reading with the ear the audio asked for, {target}: the audio "
+                                   f"decision model heard {audio.get('kind')} where the account routes to {primary}.")  # fmt: skip
+                        else:
+                            why = f"Check the focused reading with the corrective ear, {target}" + (
+                                "." if target == corrective else f", in place of {corrective}, which no offered route hears."
+                            )
                         break
         if choice is None and not why and generate and int(circuit.get("depth") or 0) < int(circuit.get("max_depth") or 0):
             want = "music" if "music" in (route.get("heard_as") or []) else "sfx"
@@ -232,6 +250,7 @@ class AkouoDecisionProvider:
                 "layer": layer,
                 "ear": ear,
                 "route": {key: route.get(key) for key in ("primary", "secondary", "corrective", "confidence", "heard_as", "router")},
+                **({"audio_route": audio} if audio else {}),
                 "reasoning": reasoning or None,
                 "alternative_reading": route.get("alternative_reading"),
             },
