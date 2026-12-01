@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.17.0 — 2026-12-01
 
 - `POST /reasoning/workspace/direction`: one listening instruction, in Spanish or English, turned
   by the admitted local planner (`local_ecology`) into the object the host's schema describes,
