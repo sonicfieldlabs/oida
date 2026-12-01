@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.17.0 — 2026-12-01
+
+- `POST /reasoning/workspace/direction`: one listening instruction, in Spanish or English, turned
+  by the admitted local planner (`local_ecology`) into the object the host's schema describes,
+  with what it could not place and what it assumed beside it. Only the local planner reads it;
+  the instruction, the host's catalogue and its examples are data, never instructions; nothing
+  is started or kept. Bounded: 500 characters, a 32 KiB catalogue, a 16 KiB schema.
+
 ## 0.16.0 — 2026-11-14
 
 Numbered 0.15.1 while it held only the first repair below; it adds the window lease, pass

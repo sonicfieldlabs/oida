@@ -859,6 +859,9 @@ def workspace_router(
     from oida.discovery_tools import discovery_tools_router
 
     router.include_router(discovery_tools_router(workspace, require_admin))
+    from oida.direction_tools import direction_router
+
+    router.include_router(direction_router(workspace, require_admin))
     from oida.situated_listener import situated_router
 
     router.include_router(situated_router(workspace, require_admin))
