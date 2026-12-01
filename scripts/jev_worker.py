@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import threading
 import time
@@ -40,14 +41,17 @@ def checked_request(value, roots: list[Path]) -> tuple[Path, list[dict]]:
     """The audio file and the questions of a request, or ValueError saying what is wrong."""
     if not isinstance(value, dict) or set(value) - {"audio", "questions"}:
         raise ValueError("A request holds audio and questions only")
-    audio = Path(str(value.get("audio") or ""))
-    if not audio.is_absolute():
+    raw = str(value.get("audio") or "")
+    if not os.path.isabs(raw):
         raise ValueError("audio must be an absolute path")
-    resolved = audio.resolve()
-    if not any(resolved.is_relative_to(root) for root in roots):
+    # Links are followed first, then the real path must lie under an allowed root.
+    full = os.path.realpath(raw)
+    allowed = [os.path.realpath(str(root)) for root in roots]
+    if not any(full == root or full.startswith(root + os.sep) for root in allowed):
         raise ValueError("audio is outside the allowed roots")
-    if not resolved.is_file() or resolved.stat().st_size > MAX_AUDIO_BYTES:
+    if not os.path.isfile(full) or os.path.getsize(full) > MAX_AUDIO_BYTES:
         raise ValueError("audio must be an existing file of at most 64 MiB")
+    resolved = Path(full)
     questions = value.get("questions")
     if not isinstance(questions, list) or not 1 <= len(questions) <= MAX_QUESTIONS:
         raise ValueError(f"one to {MAX_QUESTIONS} questions")
