@@ -366,6 +366,92 @@ class CovenantEngine:
                 return str(rule["text"])
         return None
 
+    def refuse_missing_consent(self, *, consent_granted: bool = False) -> str | None:
+        """Return the refusing rule text when the covenant requires explicit consent."""
+        if consent_granted:
+            return None
+        for rule in self.covenant.rules_for("require_consent"):
+            return str(rule["text"])
+        return None
+
+    def forbids_speech(self) -> bool:
+        """True when speech routes or speech disclosures are barred by this covenant."""
+        aspects = self._withheld_aspects()
+        return (
+            "speech" in self._ignored_classes()
+            or "transcript" in aspects
+            or "speaker-identity" in aspects
+        )
+
+    def redact_audio_route(
+        self, audio_route: dict[str, Any] | None
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        """Redact covenant-forbidden classes/aspects from a pre-listen audio decision."""
+        if not isinstance(audio_route, dict):
+            return audio_route, []
+        redacted = json.loads(json.dumps(audio_route))
+        withheld: list[dict[str, Any]] = []
+        aspects = self._withheld_aspects()
+        classes = self._ignored_classes()
+
+        if self.forbids_speech():
+            rule = "ignore" if "speech" in classes else "do_not_reveal"
+            subject = (
+                "speech"
+                if "speech" in classes
+                else ("speaker-identity" if "speaker-identity" in aspects else "transcript")
+            )
+            redacted["allow_speech"] = False
+            answers = redacted.get("answers")
+            if isinstance(answers, dict):
+                answers.pop("speech", None)
+                kind_ans = answers.get("kind")
+                if isinstance(kind_ans, dict):
+                    probs = kind_ans.get("probabilities")
+                    if isinstance(probs, dict):
+                        probs.pop("speech", None)
+                    if kind_ans.get("choice") == "speech":
+                        kind_ans["choice"] = None
+            if (
+                redacted.get("kind") == "speech"
+                or redacted.get("preset") == "voice"
+                or redacted.get("primary_ear") == "voice-speech-listening"
+            ):
+                redacted["kind"] = None
+                redacted["preset"] = "basic"
+                redacted["primary_ear"] = None
+                redacted["withheld"] = True
+                redacted["reason"] = (
+                    f"Speech audio decision withheld under covenant {self.covenant.id}."
+                )
+                withheld.append({"rule": rule, "subject": subject, "count": 1})
+
+        if "music" in classes:
+            answers = redacted.get("answers")
+            if isinstance(answers, dict):
+                kind_ans = answers.get("kind")
+                if isinstance(kind_ans, dict):
+                    probs = kind_ans.get("probabilities")
+                    if isinstance(probs, dict):
+                        probs.pop("music", None)
+                    if kind_ans.get("choice") == "music":
+                        kind_ans["choice"] = None
+            if (
+                redacted.get("kind") == "music"
+                or redacted.get("preset") == "music"
+                or redacted.get("primary_ear") == "musical-aesthetic-listening"
+            ):
+                redacted["kind"] = None
+                redacted["preset"] = "basic"
+                redacted["primary_ear"] = None
+                redacted["withheld"] = True
+                redacted["reason"] = (
+                    f"Music audio decision withheld under covenant {self.covenant.id}."
+                )
+                withheld.append({"rule": "ignore", "subject": "music", "count": 1})
+
+        return redacted, withheld
+
     def clamp_window(self, seconds: float | None) -> tuple[float | None, str | None]:
         cap = self.max_window_seconds()
         if cap is not None and seconds is not None and float(seconds) > cap:

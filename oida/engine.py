@@ -21,7 +21,7 @@ def build_engine(config: OidaConfig) -> MossEngine:
         # the substitution; if none is, the pass refuses. The stub is a profile,
         # not a fallback.
         if config.backup_model:
-            backup = MpsMossEngine(config)
+            backup = MpsMossEngine(config, lock=engine._lock)
             for kind in ("instruct", "thinking", "transcription", "music", "targeted_relisten"):
                 backup.set_model(kind, config.backup_model)
             return FallbackEngine(primary=engine, fallback=backup, backup_model=config.backup_model)
@@ -50,6 +50,19 @@ class FallbackEngine(MossEngine):
             from oida.reasoning.audio_selection import selected_audio_model
             if selected_audio_model() is not None:
                 raise
+            # Under single residency, release any primary model before loading
+            # the backup checkpoint so both never sit in GPU memory together.
+            primary_config = getattr(self.primary, "config", None)
+            if (
+                str(getattr(primary_config, "resident_mode", "single") or "single").lower() == "single"
+                and hasattr(self.primary, "_clear_loaded_models")
+            ):
+                lock = getattr(self.primary, "_lock", None)
+                if lock is not None:
+                    with lock:
+                        self.primary._clear_loaded_models(except_model=None)
+                else:
+                    self.primary._clear_loaded_models(except_model=None)
             result = self.fallback.generate(*args, **kwargs)
             provenance = list(result.pass_provenance or [])
             # The substitution is a fact about this pass and travels with it.

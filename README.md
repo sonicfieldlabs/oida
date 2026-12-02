@@ -2,6 +2,14 @@
 
 > **Public alpha · Open research release · Local-first · Open-source · Under active development**
 
+The 0.19.0 release hardens routing admission, covenant gate ordering, audio decisions, and
+single-model residency: Jev-assisted AKOÚŌ proposals are admitted cleanly alongside deterministic
+cost accounting, Covenant Gate 1 and source SHA verification run strictly before audio decisions,
+near-silent audio routes directly to measured signal inspection (`< -55 dBFS`), `scripts/jev_worker.py`
+adds CUDA + MPS support, single-pass audio encoder caching, and `/unload` + idle weight release,
+and the `music` preset keeps its passes on one Thinking model under single residency (with opt-in
+`OIDA_MOSS_RESIDENT=pair` for dual residency).
+
 The 0.18.0 release (GitHub, 1 December 2026) adds audio decisions: an audio decision model on
 this computer (Qwen-Audio-3.1-Jev-Tiny) can hear an excerpt before any model pass and choose its
 AKOÚŌ route, or only inform recursion, under switches the owner sets
@@ -304,7 +312,7 @@ component for explicit cultivation handoffs.
 | [AKOÚŌ](https://github.com/sonicfieldlabs/akouo) | `akouo-contract 0.13.1` (pinned) / `akouo/v0.10` | Representation routes and complete-file scoped lifecycle beside the existing listening vocabulary and claim boundaries. |
 | [Earworm / Akousma](https://github.com/sonicfieldlabs/earworm) | `akousma 0.11.0` (pinned) / opt-in spec v1.9, listening circuits | Exact representation custody, current shared material uses and returns beside existing audio memory; listening circuits and run memory. |
 | [Akousmata](https://github.com/sonicfieldlabs/akousmata) | Pinned `akousmata 0.10.0` | Embedded library and private inscription reader with comparison, selected export and prepared returns; runs and circuits. |
-| OÍDA gateway | `sonicfield-oida 0.18.0` / `oida/gateway/v0.6` plus `oida/representation-execution/v1` | Versioned primary-text execution and adoption alongside existing REST, MCP, audio and host-perception paths. |
+| OÍDA gateway | `sonicfield-oida 0.19.0` / `oida/gateway/v0.6` plus `oida/representation-execution/v1` | Versioned primary-text execution and adoption alongside existing REST, MCP, audio and host-perception paths. |
 | [GERM](https://github.com/sonicfieldlabs/germ) | Optional owner; no version pinned | Explicit sound, prompt, and lineage handoff when separately installed and enabled; exact environment/owner qualification is separate. |
 | [Algophony](https://github.com/sonicfieldlabs/algophony) | Integration; no version pinned | Batch evaluation can consume the same AKOÚŌ reports and Earworm context. |
 | [ORAM](https://github.com/sonicfieldlabs/oram) | No version pinned | ORAM recordings and exports can be listened and remembered through the normal file surface; no special adapter is required. |

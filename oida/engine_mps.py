@@ -35,7 +35,9 @@ _HF_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9.
 class MpsMossEngine(MossEngine):
     profile = "mac-mps"
 
-    def __init__(self, config: OidaConfig) -> None:
+    def __init__(
+        self, config: OidaConfig, *, lock: threading.Lock | None = None
+    ) -> None:
         self.config = config
         self._models: dict[str, object] = {}
         self._weight_provenance: dict[str, dict] = {}
@@ -47,7 +49,7 @@ class MpsMossEngine(MossEngine):
         self._weight_cache = WeightHashCache(
             Path(data_dir) / "cache" / "weight-inventory.json" if data_dir else None
         )
-        self._lock = threading.Lock()
+        self._lock = lock if lock is not None else threading.Lock()
         self._native_decoder = None
         if config.moss_audio_repo:
             src = config.moss_audio_repo
@@ -130,8 +132,15 @@ class MpsMossEngine(MossEngine):
 
         _adapt_moss_generation(MossAudioModel)
 
-        if self.config.resident_mode == "single":
+        mode = str(getattr(self.config, "resident_mode", "single") or "single").lower()
+        if mode == "single":
             self._clear_loaded_models(except_model=None)
+        elif mode == "pair":
+            keep = {self.config.instruct_model, self.config.thinking_model}
+            if model_id not in keep or len(set(self._models) | {model_id}) > 2:
+                self._clear_loaded_models(except_models=keep & {model_id})
+            else:
+                self._clear_loaded_models(except_models=keep)
 
         model_source, revision = self._resolve_model_source(model_id)
         if revision is not None:
@@ -326,14 +335,22 @@ class MpsMossEngine(MossEngine):
             },
         }
 
-    def _clear_loaded_models(self, except_model: str | None) -> None:
-        if except_model is not None and set(self._models) == {except_model}:
+    def _clear_loaded_models(
+        self,
+        except_model: str | None = None,
+        *,
+        except_models: set[str] | None = None,
+    ) -> None:
+        keep = set(except_models) if except_models is not None else set()
+        if except_model is not None:
+            keep.add(except_model)
+        if not self._models or set(self._models) <= keep:
             return
-        self._models = {key: value for key, value in self._models.items() if key == except_model}
-        self._processors = {key: value for key, value in self._processors.items() if key == except_model}
-        self._weight_provenance = {key: value for key, value in self._weight_provenance.items() if key == except_model}
-        self._loaded_revisions = {key: value for key, value in self._loaded_revisions.items() if key == except_model}
-        self._load_receipts = {key: value for key, value in self._load_receipts.items() if key == except_model}
+        self._models = {key: value for key, value in self._models.items() if key in keep}
+        self._processors = {key: value for key, value in self._processors.items() if key in keep}
+        self._weight_provenance = {key: value for key, value in self._weight_provenance.items() if key in keep}
+        self._loaded_revisions = {key: value for key, value in self._loaded_revisions.items() if key in keep}
+        self._load_receipts = {key: value for key, value in self._load_receipts.items() if key in keep}
         try:
             import gc
             import torch
@@ -784,7 +801,7 @@ def repeating_tail(ids: list[int], *, min_tokens: int = 48, max_period: int = 64
         repeats = max(min_repeats, -(-min_tokens // period))
         span = period * repeats
         if len(ids) < span:
-            break
+            continue
         unit = ids[-period:]
         if ids[-span:] == unit * repeats:
             return period
@@ -830,6 +847,7 @@ class ThinkingBudget:
         # The bare end tag, however the model spaced it, counts as a close of its own.
         self.end_ids = list(end_ids or close_ids)
         self.forced = False
+        self.closed = False
 
     def _forced_prefix(self, new: list[int]) -> int:
         for k in range(min(len(self.close_ids), len(new)), 0, -1):
@@ -838,15 +856,23 @@ class ThinkingBudget:
         return 0
 
     def __call__(self, input_ids, scores):
+        if self.closed:
+            return scores
         new = input_ids[0, self.prompt_length :].tolist()
         if len(new) < self.budget and not self.forced:
             return scores
-        if (self.forced and new[-len(self.close_ids):] == self.close_ids) or (not self.forced and self._closed(new)):
+        if self.forced and new[-len(self.close_ids) :] == self.close_ids:
+            self.closed = True
+            return scores
+        if not self.forced and self._closed(new):
+            self.closed = True
             return scores
         if self.forced and self.close_ids[-1] in new and self._forced_prefix(new) == 0:
+            self.closed = True
             return scores
         k = self._forced_prefix(new)
         if k >= len(self.close_ids):
+            self.closed = True
             return scores
         self.forced = True
         target = self.close_ids[k]
@@ -872,6 +898,6 @@ def split_reasoning(text: str, *, thinking: bool = False, stop: str | None = Non
         head, _, answer = text.rpartition(end_tag)
         reasoning = head.split(THINK_OPEN, 1)[-1].strip()
         return reasoning or None, answer.replace(THINK_OPEN, "").strip()
-    if THINK_OPEN in text or (thinking and stop == "max_new_tokens"):
+    if THINK_OPEN in text or (thinking and stop in {"max_new_tokens", "repetition"}):
         return text.split(THINK_OPEN, 1)[-1].strip() or None, ""
     return None, text.strip()

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import subprocess
 import tempfile
 import threading
@@ -14,6 +15,7 @@ import time
 from fastapi import FastAPI, HTTPException, Request
 from akousma.resource_admission import heavy_lease
 
+from oida.pass_provenance import WeightHashCache
 from oida.reasoning.local.worker import task_of
 
 
@@ -53,6 +55,7 @@ def create_app(config_path=None):
     if len(token) < 32:
         raise ValueError("Invalid local gateway credential")
     slot = threading.BoundedSemaphore(1)
+    hash_cache = WeightHashCache(None)
 
     def validate(entry):
         if (
@@ -61,7 +64,7 @@ def create_app(config_path=None):
             or not entry.get("files")
         ):
             raise ValueError("Planning deployment not admitted")
-        if any(sha(p) != digest for p, digest in entry["files"].items()):
+        if any(hash_cache.digest(p) != digest for p, digest in entry["files"].items()):
             raise ValueError("Planning artifacts changed since evaluation")
         if str(Path(__file__).with_name("worker.py")) not in entry["files"]:
             raise ValueError("Worker missing from admission")
@@ -166,11 +169,17 @@ def create_app(config_path=None):
                         return value
                     finally:
                         if process.poll() is None:
-                            process.terminate()
+                            try:
+                                os.killpg(process.pid, signal.SIGTERM)
+                            except (ProcessLookupError, PermissionError, OSError):
+                                process.terminate()
                             try:
                                 process.wait(timeout=2)
                             except subprocess.TimeoutExpired:
-                                process.kill()
+                                try:
+                                    os.killpg(process.pid, signal.SIGKILL)
+                                except (ProcessLookupError, PermissionError, OSError):
+                                    process.kill()
                                 process.wait()
         finally:
             slot.release()

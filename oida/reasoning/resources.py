@@ -117,8 +117,11 @@ def resource_assessment(
         for item in selected
         if isinstance(item.get("recommended_ram_gb"), (int, float))
     ]
-    mode = "multi" if str(resident_mode).lower() == "multi" else "single"
-    estimated_peak = (sum(estimates) if mode == "multi" else max(estimates, default=0.0)) or None
+    raw_mode = str(resident_mode or "single").lower()
+    mode = raw_mode if raw_mode in {"multi", "pair"} else "single"
+    estimated_peak = (
+        sum(estimates) if mode in {"multi", "pair"} else max(estimates, default=0.0)
+    ) or None
     if estimated_peak is None:
         level = "unknown" if selected else "ok"
     elif total_ram is not None and estimated_peak > total_ram:

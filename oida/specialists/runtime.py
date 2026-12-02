@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 import threading
@@ -20,6 +21,7 @@ from uuid import uuid4
 
 from akousma.deployments import DeploymentRegistry
 from oida.operation_control import checkpoint
+from oida.pass_provenance import WeightHashCache
 
 TASKS = {
     "transcribe": ("qwen3-asr-06b", "Qwen3 ASR · 0.6B (MLX 4-bit)"),
@@ -53,6 +55,7 @@ class Specialists:
         self.errors = {}
         self.slot = threading.BoundedSemaphore(1)
         self.waiters = threading.BoundedSemaphore(4)
+        self._hash_cache = WeightHashCache(None)
         if config_path is None:
             config_path = os.environ.get("OIDA_SPECIALISTS_CONFIG")
         configs = []
@@ -112,7 +115,7 @@ class Specialists:
             ]
             if any(path not in files for path in required):
                 return ["Missing required artifact hash"]
-            if any(digest(path) != expected for path, expected in files.items()):
+            if any(self._hash_cache.digest(path) != expected for path, expected in files.items()):
                 return ["Artifact changed since validation"]
             if not Path(entry["python"]).is_file():
                 return ["Specialist Python environment missing"]
@@ -343,10 +346,8 @@ class Specialists:
         import soundfile as sf
 
         duration = sf.info(path).duration
+        # registry.require invokes the registered verify() callback for this entry.
         self.registry.require(entry["manifest"]["id"], task, duration)
-        problems = self.verify(entry)
-        if problems:
-            raise ValueError("; ".join(problems))
         if not self.waiters.acquire(blocking=False):
             raise RuntimeError("Specialist queue full; retry later")
         acquired = False
@@ -439,11 +440,17 @@ class Specialists:
                         return value
                     finally:
                         if process.poll() is None:
-                            process.terminate()
+                            try:
+                                os.killpg(process.pid, signal.SIGTERM)
+                            except (ProcessLookupError, PermissionError, OSError):
+                                process.terminate()
                             try:
                                 process.wait(timeout=2)
                             except subprocess.TimeoutExpired:
-                                process.kill()
+                                try:
+                                    os.killpg(process.pid, signal.SIGKILL)
+                                except (ProcessLookupError, PermissionError, OSError):
+                                    process.kill()
                                 process.wait()
         finally:
             if acquired:

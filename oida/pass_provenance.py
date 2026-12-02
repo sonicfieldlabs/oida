@@ -66,6 +66,25 @@ class WeightHashCache:
         return row
 
 
+    def digest(self, path: Path | str) -> str:
+        """Return SHA-256 of ``path``, reusing cached digest while stat identity matches."""
+        target = Path(path)
+        before = _file_state(target)
+        row = self.get(target, before)
+        if row is not None:
+            return str(row["sha256"])
+        hasher = hashlib.sha256()
+        with target.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                hasher.update(block)
+        after = _file_state(target)
+        if before != after:
+            raise ValueError("Artifact changed while its digest was being verified")
+        value = hasher.hexdigest()
+        self.put(target, after, value)
+        return value
+
+
 def weight_inventory(
     directory: Path,
     *,

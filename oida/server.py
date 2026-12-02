@@ -366,6 +366,7 @@ class ListenEventRequest(PathRequest):
     # spec v1.3 sovereignty: pin a named covenant for this listen; None uses
     # the active covenant; the layer is empty by default.
     covenant: str | None = None
+    consent_granted: bool = False
     # Opt-in only. The UI exposes this beside Music mode; other routes ignore
     # it so recognition cannot be enabled accidentally by a stale client.
     song_id: bool = False
@@ -810,6 +811,7 @@ def create_app(
         refusal = (
             covenant_engine.refuse_source(source_type)
             or covenant_engine.refuse_quiet_hours()
+            or covenant_engine.refuse_missing_consent()
         )
         if refusal:
             raise HTTPException(
@@ -1719,6 +1721,9 @@ def create_app(
                     aggregate.get("short_summary") or aggregate.get("title") or ""
                 )
                 or None,
+                location=event.get("location")
+                if isinstance(event.get("location"), dict)
+                else None,
                 capture=event.get("capture")
                 if isinstance(event.get("capture"), dict)
                 else None,
@@ -3228,18 +3233,6 @@ def create_app(
         try:
             checkpoint()
             path = _require_existing_path(req.path)
-            from oida.audio_decisions import for_listening
-            from oida.stage_timing import stage
-
-            with stage("audio_decision"):
-                audio_route = for_listening(
-                    req.route_preset, path, audio_settings, allow_speech=req.allow_speech_route
-                )
-            preset = route_preset(
-                audio_route["preset"]
-                if audio_route is not None and audio_route.get("applied")
-                else req.route_preset
-            )
             if req.expected_source_sha256:
                 from oida.pass_provenance import audio_fingerprint
 
@@ -3269,21 +3262,21 @@ def create_app(
 
             # The sovereignty layer (spec v1.3): empty by default; the active
             # covenant — or one pinned by name on this request — gates what is
-            # listened to, revealed, and retained. Withholding is honest,
-            # attributed absence, carried on the event's covenant block.
+            # listened to, revealed, and retained BEFORE any audio decision model
+            # or perception pass touches the excerpt.
             try:
                 covenant_engine = covenant_store.engine(override_name=req.covenant)
             except FileNotFoundError as exc:
                 raise ValueError(str(exc)) from exc
             covenant_rules_applied: list[str] = []
             covenant_withheld: list[dict[str, object]] = []
-            passes = (
-                list(req.passes) if req.passes is not None else list(preset.moss_passes)
-            )
             if covenant_engine is not None:
                 refusal = (
                     covenant_engine.refuse_source(source_type)
                     or covenant_engine.refuse_quiet_hours()
+                    or covenant_engine.refuse_missing_consent(
+                        consent_granted=bool(getattr(req, "consent_granted", False))
+                    )
                 )
                 if refusal:
                     broadcaster.publish(
@@ -3329,18 +3322,56 @@ def create_app(
                     if window_rule:
                         capture_info["seconds"] = clamped
                         covenant_rules_applied.append(f"max_window:{float(clamped):g}")
-                passes, pass_rules = covenant_engine.filter_passes(passes)
-                covenant_rules_applied.extend(pass_rules)
                 location, location_withheld = covenant_engine.apply_location(location)
                 covenant_withheld.extend(location_withheld)
-                if covenant_engine.forbids_retention("raw-audio") and source_type in {
-                    "live_input",
-                    "system_output",
-                    "buffer",
-                }:
+                if covenant_engine.forbids_retention("raw-audio"):
                     if raw_audio_policy in {"saved", "external_ref"}:
-                        raw_audio_policy = _raw_audio_policy("temp")
+                        target_policy = (
+                            "temp"
+                            if source_type in {"live_input", "system_output", "buffer"}
+                            else "not_stored"
+                        )
+                        raw_audio_policy = _raw_audio_policy(target_policy)
                         covenant_rules_applied.append("do_not_retain:raw-audio")
+
+            from oida.audio_decisions import for_listening
+            from oida.stage_timing import stage
+
+            allow_speech_for_decision = bool(req.allow_speech_route) and not (
+                covenant_engine is not None and covenant_engine.forbids_speech()
+            )
+            requested_for_decision = (
+                "auto"
+                if (
+                    req.route_preset == "auto-speech"
+                    and covenant_engine is not None
+                    and covenant_engine.forbids_speech()
+                )
+                else req.route_preset
+            )
+            with stage("audio_decision"):
+                audio_route = for_listening(
+                    requested_for_decision,
+                    path,
+                    audio_settings,
+                    allow_speech=allow_speech_for_decision,
+                )
+            if covenant_engine is not None and audio_route is not None:
+                audio_route, audio_route_withheld = covenant_engine.redact_audio_route(
+                    audio_route
+                )
+                covenant_withheld.extend(audio_route_withheld)
+            preset = route_preset(
+                audio_route["preset"]
+                if audio_route is not None and audio_route.get("applied")
+                else req.route_preset
+            )
+            passes = (
+                list(req.passes) if req.passes is not None else list(preset.moss_passes)
+            )
+            if covenant_engine is not None:
+                passes, pass_rules = covenant_engine.filter_passes(passes)
+                covenant_rules_applied.extend(pass_rules)
 
             metadata: dict[str, object] = {"raw_audio_policy": raw_audio_policy}
             if file_window is not None:
@@ -4181,6 +4212,11 @@ def create_app(
                     "apparatus": event.get("apparatus") or {},
                     "disagreements": event.get("disagreements") or [],
                     "routes": event.get("routes") or [],
+                    **(
+                        {"audio_route": event["audio_route"]}
+                        if isinstance(event.get("audio_route"), dict)
+                        else {}
+                    ),
                 }
                 # the covenant may have withheld or coarsened the location and
                 # attached its identity — the record carries the event's truth
@@ -5145,9 +5181,13 @@ def create_app(
     def audio_decisions_update_endpoint(body: dict[str, Any], request: Request) -> dict[str, Any]:
         require_local_admin(request)
         try:
-            audio_settings.update(body)
+            updated = audio_settings.update(body)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
+        if updated.get("enabled") is False:
+            from oida.audio_decisions import unload_model
+
+            unload_model()
         return audio_health()
 
     @app.get("/reasoning/budget")

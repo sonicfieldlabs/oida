@@ -21,10 +21,12 @@ the ear the audio asked for, and a local planner sees it beside the records.
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 CONTRACT = "oida/audio-route/v1"
 #: The route a listening takes when the audio cannot be decided.
@@ -33,6 +35,10 @@ FALLBACK = "basic"
 CONFIDENT = 0.6
 #: A speech probability at or above this counts as speech.
 SPEECH = 0.8
+#: Near-silent clips below these measured levels skip the audio decision model
+#: (which hallucinates speech on near-silence) and route directly to signal.
+SILENCE_RMS_DBFS = -55.0
+SILENCE_PEAK_DBFS = -45.0
 
 KINDS = {
     "music": "Music: instruments, singing, rhythm or melody",
@@ -101,6 +107,44 @@ def _request(url: str, body: dict | None, timeout: float) -> dict:
     return value
 
 
+def _signal_levels_dbfs(path) -> tuple[float, float] | None:
+    """Cheaply measure (rms_dbfs, peak_dbfs) from a local audio file, or None if unreadable."""
+    try:
+        audio_path = Path(path)
+        if not audio_path.is_file():
+            return None
+        import numpy as np
+        import soundfile as sf
+
+        with sf.SoundFile(str(audio_path)) as handle:
+            if handle.frames <= 0:
+                return (-120.0, -120.0)
+            max_frames = int(min(handle.frames, max(1, handle.samplerate) * 60))
+            samples = handle.read(max_frames, dtype="float32", always_2d=False)
+        if samples.size == 0:
+            return (-120.0, -120.0)
+        peak = float(np.max(np.abs(samples)))
+        rms = float(np.sqrt(np.mean(np.square(samples, dtype=np.float64))))
+        rms_db = 20.0 * math.log10(rms) if rms > 1e-6 else -120.0
+        peak_db = 20.0 * math.log10(peak) if peak > 1e-6 else -120.0
+        return (rms_db, peak_db)
+    except Exception:
+        return None
+
+
+def unload_model(url: str | None = None, *, timeout: float = 2.0) -> bool:
+    """Ask the local Jev worker to release GPU weights when audio decisions are disabled."""
+    url = url or configured_url()
+    if not url:
+        return False
+    _HEALTH.pop(url, None)
+    try:
+        _request(url + "/unload", {}, timeout)
+        return True
+    except (OSError, ValueError, urllib.error.URLError):
+        return False
+
+
 def choose(answers: dict, *, allow_speech: bool) -> dict:
     """The route a listening takes from the model's answers, with the reason, as a pure function."""
     speech = float(((answers.get("speech") or {}).get("noul")) or 0.0)
@@ -112,7 +156,7 @@ def choose(answers: dict, *, allow_speech: bool) -> dict:
         if allow_speech:
             preset, ear, why = "voice", "voice-speech-listening", f"Speech is present ({speech:.2f})."
         else:
-            preset, ear = FALLBACK, "voice-speech-listening"
+            preset, ear = FALLBACK, None
             why = f"Speech is present ({speech:.2f}); speech routes are not allowed for this listening, so it is heard generally."
         return dict(kind="speech", confidence=round(speech, 4), preset=preset, primary_ear=ear, reason=why)
     if kind and kind != "speech" and confidence >= CONFIDENT:
@@ -132,6 +176,25 @@ def decide_route(path, *, allow_speech: bool = False, url: str | None = None, ti
     if not url:
         return {**block, "preset": FALLBACK, "status": "unconfigured",
                 "reason": "No audio decision model is configured; the listening is heard generally."}  # fmt: skip
+    levels = _signal_levels_dbfs(path)
+    if levels is not None and levels[0] < SILENCE_RMS_DBFS and levels[1] < SILENCE_PEAK_DBFS:
+        rms_db, peak_db = levels
+        return {
+            **block,
+            "status": "decided",
+            "evidence_status": "measured",
+            "kind": "silence",
+            "confidence": 1.0,
+            "preset": "signal",
+            "primary_ear": "signal-inspection-listening",
+            "model": "oida-dsp-silence-gate",
+            "signal_levels": {"rms_dbfs": round(rms_db, 1), "peak_dbfs": round(peak_db, 1)},
+            "reason": (
+                f"Near-silent audio (RMS {rms_db:.1f} dBFS, peak {peak_db:.1f} dBFS); "
+                "routed to measured signal inspection without invoking the audio decision model."
+            ),
+            "ms": round(1000 * (time.perf_counter() - started)),
+        }
     try:
         value = _request(url + "/decide", {"audio": str(path), "questions": QUESTIONS}, timeout)
         answers = value.get("answers")

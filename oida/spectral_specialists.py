@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 import shutil
@@ -110,6 +111,7 @@ def run(task, samples, rate):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             env=environment,
+            start_new_session=True,
         )
         started = time.monotonic()
         try:
@@ -142,5 +144,8 @@ def run(task, samples, rate):
             return data, json.loads(metadata_path.read_text())
         finally:
             if child.poll() is None:
-                child.kill()
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    child.kill()
             child.wait(timeout=5)

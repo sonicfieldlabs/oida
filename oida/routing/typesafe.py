@@ -34,7 +34,28 @@ MAX_EVIDENCE_TEXT = 500
 _SUM_TOLERANCE = 0.02
 
 
-def external_state(context: dict) -> dict:
+def _sanitized_audio_route(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    kind = value.get("kind")
+    kind_clean = str(kind).strip()[:40] if isinstance(kind, str) and kind.strip() else None
+    confidence = value.get("confidence")
+    conf_clean: float | None = None
+    if (
+        isinstance(confidence, (int, float))
+        and not isinstance(confidence, bool)
+        and math.isfinite(confidence)
+        and 0.0 <= float(confidence) <= 1.0
+    ):
+        conf_clean = round(float(confidence), 4)
+    ear = value.get("primary_ear")
+    ear_clean = str(ear).strip()[:80] if isinstance(ear, str) and ear.strip() else None
+    if kind_clean is None and conf_clean is None and ear_clean is None:
+        return None
+    return {"kind": kind_clean, "confidence": conf_clean, "primary_ear": ear_clean}
+
+
+def external_state(context: dict, *, include_audio_route: bool = False) -> dict:
     """The minimized state sent to an external provider (plan §7.3).
 
     Only decision-relevant fields: offered candidates, allowed actions, the
@@ -77,7 +98,7 @@ def external_state(context: dict) -> dict:
             # Typed attribution/caveats survive even when the text preview is
             # truncated. The specialist whitelist rejects arbitrary dictionary data.
             external_state_entry["specialist"] = specialist
-    return {
+    state: dict[str, Any] = {
         "goal": safe_external_text(context.get("goal"), limit=500)
         or "Decide the next bounded listening action",
         "candidates": [
@@ -104,6 +125,11 @@ def external_state(context: dict) -> dict:
         },
         "subject_generated": bool(context.get("subject_generated")),
     }
+    if include_audio_route:
+        sanitized = _sanitized_audio_route(context.get("audio_route"))
+        if sanitized is not None:
+            state["audio_route"] = sanitized
+    return state
 
 
 def _question_view(question: DecisionQuestion, context: dict) -> dict:
@@ -150,7 +176,7 @@ class TypesafeDecisionProvider:
         self._transport = transport or _post_json
 
     def probe(self) -> dict:
-        configured = bool(self._api_key())
+        configured = bool(self._api_key_getter())
         return dict(
             id=self.provider_id,
             name="Jev · TypeSafe SystemOne",
@@ -171,7 +197,12 @@ class TypesafeDecisionProvider:
         self, context: dict, questions: list[DecisionQuestion], settings=None
     ) -> DecisionProposal:
         context_sha256 = context_digest(context)
-        state = external_state(context)
+        state = external_state(
+            context,
+            include_audio_route=bool(
+                getattr(settings, "allow_external_audio_route", False)
+            ),
+        )
         questions_body = {
             question.id: _question_view(question, context)
             for question in questions or []
@@ -229,7 +260,12 @@ class TypesafeDecisionProvider:
             return self._abstain(context_sha256, str(exc))
         if response["model"] != requested_model:
             return self._abstain(context_sha256, "Jev response used a different model version")
-        answer = response["answers"]["next_action"]
+        question_id = (
+            "next_action"
+            if "next_action" in questions_body
+            else next(iter(questions_body))
+        )
+        answer = response["answers"][question_id]
         usage = response.get("usage") or {}
         probabilities = answer.get("probabilities")
         if answer["choice"] == "abstain":
@@ -400,25 +436,31 @@ def _post_json(
     import urllib.request
 
     def default_send(request, timeout: float):
-        import asyncio
         import httpx
 
-        async def send_bounded():
-            # Socket inactivity timeouts alone do not bound a slow streaming
-            # response. Cancellation covers connect, headers and the whole body.
-            async with httpx.AsyncClient(timeout=timeout, trust_env=False, follow_redirects=False) as client:
-                async with client.stream("POST", request.full_url, content=request.data, headers=dict(request.header_items())) as response:
+        req_deadline = time.monotonic() + float(timeout)
+        try:
+            with httpx.Client(
+                timeout=timeout, trust_env=False, follow_redirects=False
+            ) as client:
+                with client.stream(
+                    "POST",
+                    request.full_url,
+                    content=request.data,
+                    headers=dict(request.header_items()),
+                ) as response:
                     raw = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        raw.extend(chunk[:MAX_RESPONSE_BYTES + 1 - len(raw)])
+                    for chunk in response.iter_bytes():
+                        if time.monotonic() > req_deadline:
+                            raise TimeoutError(
+                                "the decision deadline expired while reading the response"
+                            )
+                        raw.extend(chunk[: MAX_RESPONSE_BYTES + 1 - len(raw)])
                         if len(raw) > MAX_RESPONSE_BYTES:
                             break
                     return response.status_code, dict(response.headers), bytes(raw)
-
-        async def bounded():
-            return await asyncio.wait_for(send_bounded(), timeout=timeout)
-        try:
-            return asyncio.run(bounded())
+        except httpx.TimeoutException as exc:
+            raise TimeoutError("the decision request timed out") from exc
         except httpx.HTTPError as exc:
             raise TypesafeError("transport failed: " + type(exc).__name__) from exc
 
