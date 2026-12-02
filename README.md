@@ -2,68 +2,41 @@
 
 > **Public alpha · Open research release · Local-first · Open-source · Under active development**
 
-The 0.19.0 release hardens routing admission, covenant gate ordering, audio decisions, and
-single-model residency: Jev-assisted AKOÚŌ proposals are admitted cleanly alongside deterministic
-cost accounting, Covenant Gate 1 and source SHA verification run strictly before audio decisions,
-near-silent audio routes directly to measured signal inspection (`< -55 dBFS`), `scripts/jev_worker.py`
-adds CUDA + MPS support, single-pass audio encoder caching, and `/unload` + idle weight release,
-and the `music` preset keeps its passes on one Thinking model under single residency (with opt-in
-`OIDA_MOSS_RESIDENT=pair` for dual residency).
+Oída (`0.19.0`; see [CHANGELOG.md](CHANGELOG.md) for release history) is a local listening
+instrument and agentic gateway for sound files, microphones, system audio, streams, and primary
+inscriptions. It combines deterministic signal analysis with optional audio models, keeps
+observation separate from interpretation, and remembers a listening only when asked. A sound can
+enter Oída, become an inspectable listening event, enter Akousmata as memory, and be heard again
+without erasing the earlier account. When separately enabled, GERM can receive an explicit sound,
+prompt, or lineage handoff for cultivation.
 
-The 0.18.0 release (GitHub, 1 December 2026) adds audio decisions: an audio decision model on
-this computer (Qwen-Audio-3.1-Jev-Tiny) can hear an excerpt before any model pass and choose its
-AKOÚŌ route, or only inform recursion, under switches the owner sets
-([audio decisions](docs/audio-decisions.md)); and a model pass that falls into a loop now ends there.
-The 0.17.0 release reads one listening instruction, in Spanish or
-English, with the admitted local planner and returns the order a host such as Khipu describes,
-with what it could not place and what it assumed; nothing starts and nothing is kept
-(`POST /reasoning/workspace/direction`). The 0.16.0 release (14 November 2026) lets a circuit
-hear the same live window again: a window
-lease holds exactly what was listened to, for thirty minutes at most and only
-where the source's terms allow, and ends with the audio deleted and a receipt.
-A listening may bound its passes (`max_new_tokens`, `thinking_budget`). The
-caption check declines short fragments of unstable decoding as well as long
-ones, and local passage corpora are named in the operator's configuration.
-On Apple silicon with torch 2.13 the Metal cache is released during each
-generation and sampled tokens are drawn on the CPU.
+### Current capabilities
 
-The 0.15.0 release (4 November 2026) lets a listening loop relisten by what it heard. A new local,
-deterministic decision provider, `akouo`, reads the retained account through
-AKOÚŌ's router (`akouo-contract` 0.13.1) and orders the offered moves: focus with
-the primary ear, correct, sound (Small Music for a musical ear, Small SFX
-otherwise), move on; a host may also choose a reasoner bounded by the same moves,
-with `akouo` as its fallback. A gateway listen may declare the circuit that
-produced it (`declared_circuit`, `earworm/listening-circuit/v1`), recorded on the
-record. MOSS Thinking passes on the embedded runtime now close their reasoning
-within a token budget, and a pass that never closed is not taken for an answer.
-Neither release is on PyPI, and a release does not activate an owner or qualify a model.
-
-The 0.14.1 audit repair candidate preserved exact reasoner exposure, separated
-source reports from acoustic facts, and fixed inquiry identity and recovery.
-
-The 0.14.0 source adds selected research context: exact Sonic Field Discovery
-records and hand-selected local passages a reasoner may consult, shown with its
-answer, under previewed, bounded recipes ([Research context](docs/research-context.md)).
-The 0.13.2 source added primary inscription reading and
-textual sounding. Text, JSON, Morse, notation, MIDI registries, glyphs and code
-can enter an explicit owner route; a completed text can remain its output and
-become another input. Complete LISTENING.md revisions require separate scoped
-adoption. Current material uses, exact artifact custody and provider execution
-are documented in [Primary inscriptions](docs/representations.md).
-
-Oída is a local listening instrument and agentic gateway for sound files,
-microphones, and system audio. It combines deterministic signal analysis with
-optional audio models, keeps observation separate from interpretation, and can
-remember a listening only when asked. A sound can enter Oída, become an
-inspectable listening event, enter Akousmata as memory, and be heard again
-without erasing the earlier account. When separately enabled, GERM can receive
-an explicit sound, prompt, or lineage handoff for cultivation.
+- **Accountable signal & model listening:** deterministic DSP analysis (model-free), optional local
+  MOSS-Audio Instruct and Thinking passes with token/thinking budgets and repetition detection, and
+  single-model residency (`OIDA_MOSS_RESIDENT=single` default, `pair` opt-in).
+- **Audio decisions & Covenant Gate 1:** Covenant Gate 1 and source SHA verification run strictly at
+  the audio boundary before any model pass; near-silent audio (`< -55 dBFS`) routes directly to
+  measured signal inspection; an optional local audio-decision model (Qwen-Audio-3.1-Jev-Tiny via
+  `scripts/jev_worker.py` on CUDA or MPS) can route `auto` / `auto-speech` under owner switches
+  ([audio decisions](docs/audio-decisions.md)).
+- **Recursive circuits & held live-window leases:** deterministic routing through AKOÚŌ
+  (`akouo-contract` 0.13.2) or an admitted bounded reasoner, circuit declarations
+  (`earworm/listening-circuit/v1`), and bounded live-window leases (up to 30 minutes where source
+  terms allow, ending with audio deletion and a receipt).
+- **Plain-language direction, primary inscriptions & research context:** `POST /reasoning/workspace/direction`
+  turns a Spanish or English sentence into a typed order preview without starting execution;
+  [Primary inscriptions](docs/representations.md) admit text, notation, MIDI, data, Morse, glyphs,
+  and code; [Research context](docs/research-context.md) binds selected Discovery records and local
+  passages under bounded recipes.
 
 Oída's owned model path is developed and tested first with the open-source
 MOSS-Audio Instruct and Thinking checkpoints. Those local models are the
 recommended starting point for model-backed exploration. The gateway contract
 remains model-agnostic, the deterministic path needs no model, and hosted
-providers are never enabled by default.
+providers are never enabled by default. Packages are distributed via GitHub
+releases (not PyPI); installing a release never activates an owner or qualifies
+a model.
 
 ![Oída dashboard showing a model-free signal listening](docs/assets/oida-dashboard.png)
 
