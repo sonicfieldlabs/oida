@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.19.0 — 2026-12-01
+
+- **Routing & decision admission**:
+  - Admit `audio_route` as a non-executable explanation field in `NON_EXECUTABLE_ARGUMENTS` so
+    Jev-assisted AKOÚŌ routing proposals are no longer rejected as mutated execution arguments.
+  - Treat `akouo` (`kind == "router"`) as deterministic during cost reservation and guard
+    `"speech"` / `"voice-speech-listening"` in `AkouoDecisionProvider`.
+  - Fix `TypesafeDecisionProvider.probe()`, dynamic question-id lookup, and replace `asyncio.run`
+    inside sync `_post_json` with a synchronous `httpx.Client` bounded by a wall-clock deadline.
+  - Keep `audio_route` stripped from external decision states by default; add opt-in
+    `RoutingSettings.allow_external_audio_route` forwarding only sanitized
+    `{kind, confidence, primary_ear}`.
+  - Wake `DecisionQueue.wait()` via a `threading.Condition` on terminal job transitions instead of
+    fixed 25 ms polling.
+- **Sovereignty & Covenant ordering**:
+  - Run `expected_source_sha256` verification and Covenant Gate 1 (`do_not_listen`, `quiet_hours`,
+    `require_consent`, `max_window`, `do_not_retain:raw-audio` across all source types) strictly
+    before the pre-listen audio decision model runs.
+  - Redact covenant-withheld speech/music signals from `audio_route` and disable `allow_speech`
+    when the active covenant forbids speech; pass `location` through main `remember` persistence.
+- **Audio decisions & Jev worker**:
+  - Add a free measured RMS/peak silence pre-gate (`< -55 dBFS` RMS / `< -45 dBFS` peak) that routes
+    near-silent audio directly to `signal` without invoking Jev; clear `primary_ear` when speech is
+    detected while `allow_speech=False`.
+  - Upgrade `scripts/jev_worker.py` with CUDA + MPS + CPU selection, single-pass audio encoder
+    caching across multi-question requests, `POST /unload` (invoked when audio decisions are
+    disabled), and `--idle-unload-seconds` automatic GPU weight release.
+- **Engine, residency & worker teardown**:
+  - Eliminate the 20 GB Instruct/Thinking swap on the `music` preset under single-model residency
+    by running its `caption` and `music` passes on the same Thinking checkpoint, and support opt-in
+    `OIDA_MOSS_RESIDENT=pair` alongside `single` and `multi`.
+  - Share the model lock between `FallbackEngine`'s primary and backup `MpsMossEngine` instances and
+    evict primary models before fallback under single residency.
+  - Fix `ThinkingBudget` re-triggering after `</think>`, `repeating_tail()` early `break` skipping
+    longer periods, and `split_reasoning()` leaking unclosed traces when stopped by repetition.
+  - Reuse stat-validated SHA-256 caching (`WeightHashCache`) for specialist and local planner
+    artifact verification, and terminate worker process groups with `os.killpg`.
+- Updated vendored stack wheels to `akousma 0.11.1`, `akouo-contract 0.13.2`, and `akousmata 0.10.2`.
+
 ## 0.18.0 — 2026-12-01
 
 - The owner switches audio decisions at `/listening/audio-decisions`: on or off, evidence for every

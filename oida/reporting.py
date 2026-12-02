@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import tempfile
 import unicodedata
+from dataclasses import replace
 from difflib import SequenceMatcher
 from pathlib import Path
 
@@ -12,7 +13,7 @@ from oida.chunker import Chunk, chunks_as_dicts, dedupe_events, offset_event, pl
 from oida.dsp import inspect_path
 from oida.engine_base import EngineResult, MossEngine
 from oida.parsers import parse_events, parse_music_bpm, parse_speech, parse_transcript
-from oida.recipes import GenerationSettings, get_recipe
+from oida.recipes import GenerationSettings, MUSIC_REASONING, get_recipe
 from oida.signal_listener import signal_reading_dict
 from oida.reportschema import (
     Caption,
@@ -228,16 +229,24 @@ def events(engine: MossEngine, path: str, dsp_features: dict[str, object] | None
     return corroborate_events(parsed, dsp_features or {}), result
 
 
-def caption(engine: MossEngine, path: str, detail: str = "dense") -> tuple[Caption, EngineResult]:
+def caption(
+    engine: MossEngine,
+    path: str,
+    detail: str = "dense",
+    *,
+    settings_override: GenerationSettings | None = None,
+) -> tuple[Caption, EngineResult]:
     if detail not in CAPTION_DETAILS:
         valid = ", ".join(sorted(CAPTION_DETAILS))
         raise ValueError(f"unknown caption detail: {detail}. Valid details: {valid}")
     brief_recipe = get_recipe("caption_brief")
     dense_recipe = get_recipe("caption_dense")
     if detail == "brief":
-        brief = _bound_helper(engine, path).generate(path, brief_recipe.prompt, brief_recipe.settings)
+        brief_settings = settings_override or brief_recipe.settings
+        brief = _bound_helper(engine, path).generate(path, brief_recipe.prompt, brief_settings)
         return Caption(brief=brief.text or None, dense=None), brief
-    dense = _bound_helper(engine, path).generate(path, dense_recipe.prompt, dense_recipe.settings)
+    dense_settings = settings_override or dense_recipe.settings
+    dense = _bound_helper(engine, path).generate(path, dense_recipe.prompt, dense_settings)
     return Caption(brief=None, dense=dense.text or None), dense
 
 
@@ -325,13 +334,66 @@ def _normalize_passes(passes: list[str] | tuple[str, ...] | None) -> list[str]:
     return [name for name in ALL_MOSS_PASSES if name in set(passes)]
 
 
+def _single_resident_music_caption(engine: MossEngine, selected: list[str]) -> bool:
+    """True when a music+caption report should keep both passes on the Thinking model.
+
+    Under single-model residency, running ``caption`` on Instruct and ``music`` on
+    Thinking evicts 10 GB and reloads 10 GB on every music listen. When both roles
+    target local MOSS under ``resident_mode == "single"``, running the music
+    preset's caption pass on the same ``music`` (Thinking) checkpoint avoids the
+    20 GB swap while keeping pass provenance truthful to the loaded weights.
+    """
+    if set(selected) != {"caption", "music"}:
+        return False
+    current: object = engine
+    if isinstance(current, SourceBoundEngine):
+        current = current.engine
+    if hasattr(current, "local_engine") and hasattr(current, "settings_store"):
+        try:
+            from oida.reasoning.contracts import ModelRole
+
+            configured = current.settings_store.load()
+            fast_provider = configured.roles[ModelRole.FAST_PERCEPTION].provider_id
+            music_provider = configured.roles[ModelRole.MUSIC_ANALYSIS].provider_id
+            if fast_provider != "oida_moss" or music_provider != "oida_moss":
+                return False
+        except Exception:
+            return False
+        current = current.local_engine
+    if hasattr(current, "primary"):
+        current = current.primary
+    config = getattr(current, "config", None)
+    if str(getattr(config, "resident_mode", "") or "").lower() != "single":
+        return False
+    roles_overlap = getattr(current, "_roles_overlap", None)
+    if callable(roles_overlap) and roles_overlap():
+        return False
+    return True
+
+
+def _caption_settings_for_report(engine: MossEngine, selected: list[str]) -> GenerationSettings | None:
+    if not _single_resident_music_caption(engine, selected):
+        return None
+    dense = get_recipe("caption_dense").settings
+    return replace(
+        dense,
+        model_kind="music",
+        max_new_tokens=max(dense.max_new_tokens, MUSIC_REASONING.max_new_tokens),
+    )
+
+
 def prepare_report_bindings(engine: MossEngine, path: str, passes, source: dict,
                             max_duration_s: float) -> dict:
     """Prepare bounded whole-source inputs without loading models or inference."""
     from oida.input_binding import unknown_binding
     recipes = {"transcribe": "transcribe_sentence", "caption": "caption_dense",
                "events": "events", "speech": "speech", "music": "music"}
-    kinds = dict.fromkeys(get_recipe(recipes[name]).settings.model_kind for name in _normalize_passes(passes))
+    selected = _normalize_passes(passes)
+    caption_override = _caption_settings_for_report(engine, selected)
+    kinds = dict.fromkeys(
+        (caption_override.model_kind if name == "caption" and caption_override is not None else get_recipe(recipes[name]).settings.model_kind)
+        for name in selected
+    )
     if float(source["durationSeconds"]) > max_duration_s:
         return {kind: unknown_binding("Chunked input preparation is not supported by this preflight") for kind in kinds}
     return {kind: engine.prepare_input_binding(path, kind) for kind in kinds}
@@ -374,9 +436,12 @@ def report(
     if "events" in selected:
         events_obj, events_result = events(engine, path, features if isinstance(features, dict) else {})
         engine_results.append(events_result)
+    caption_override = _caption_settings_for_report(engine, selected)
     caption_obj = Caption()
     if "caption" in selected:
-        caption_obj, caption_result = caption(engine, path, detail="dense")
+        caption_obj, caption_result = caption(
+            engine, path, detail="dense", settings_override=caption_override
+        )
         engine_results.append(caption_result)
         dense, dense_note = _guard_prose(caption_obj.dense)
         brief, brief_note = _guard_prose(caption_obj.brief)
@@ -487,7 +552,12 @@ def chunked_report(
                     all_events.append(shifted)
 
             if "caption" in selected:
-                caption_obj, caption_result = caption(engine, str(chunk_path), detail="dense")
+                caption_obj, caption_result = caption(
+                    engine,
+                    str(chunk_path),
+                    detail="dense",
+                    settings_override=_caption_settings_for_report(engine, selected),
+                )
                 engine_results.append(caption_result)
                 caption_text, caption_note = _guard_prose(caption_obj.dense or caption_obj.brief)
                 if caption_note and caption_note not in sanity_notes:

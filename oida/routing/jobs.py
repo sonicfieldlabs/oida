@@ -62,6 +62,7 @@ class DecisionQueue:
         self.journal, self.execute = journal, execute
         self.lock = threading.Lock()
         self.wake = threading.Event()
+        self.done_cv = threading.Condition()
         self.worker = None
         self.closed = False
         with journal.connection() as db:
@@ -91,11 +92,16 @@ class DecisionQueue:
                 self.worker.start()
         self.wake.set()
 
+    def _notify_done(self):
+        with self.done_cv:
+            self.done_cv.notify_all()
+
     def close(self):
         self.closed = True
         with self.journal.connection() as db:
             db.execute("UPDATE routing_jobs SET cancel_requested=1 WHERE status='running'")
         self.wake.set()
+        self._notify_done()
         if self.worker and self.worker is not threading.current_thread():
             self.worker.join(timeout=2)
 
@@ -149,6 +155,7 @@ class DecisionQueue:
         with self.journal.connection() as db:
             db.execute("UPDATE routing_jobs SET cancel_requested=1,status=CASE WHEN status='queued' THEN 'cancelled' ELSE status END,finished_at=CASE WHEN status='queued' THEN ? ELSE finished_at END WHERE id=? AND status IN ('queued','running')", (time.time(), identifier))
         self.wake.set()
+        self._notify_done()
         return self.get(identifier)
 
     def state(self):
@@ -163,16 +170,20 @@ class DecisionQueue:
         return {"capacity": self.capacity, "per_agent_capacity": self.per_agent_capacity, "counts": counts, "jobs": rows}
 
     def _claim(self):
+        terminated = False
         with self.journal.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             now = time.time()
-            db.execute("UPDATE routing_jobs SET status='expired',finished_at=?,error_code=409,error='Decision deadline expired in queue' WHERE status='queued' AND deadline_at<=?", (now, now))
-            db.execute("UPDATE routing_jobs SET status='interrupted',finished_at=?,error_code=409,error='Workspace generation changed; no queued request was replayed' WHERE status='queued' AND (binding IS NULL OR binding!=?)", (now, workspace_binding()))
+            c1 = db.execute("UPDATE routing_jobs SET status='expired',finished_at=?,error_code=409,error='Decision deadline expired in queue' WHERE status='queued' AND deadline_at<=?", (now, now))
+            c2 = db.execute("UPDATE routing_jobs SET status='interrupted',finished_at=?,error_code=409,error='Workspace generation changed; no queued request was replayed' WHERE status='queued' AND (binding IS NULL OR binding!=?)", (now, workspace_binding()))
+            terminated = (c1.rowcount or 0) > 0 or (c2.rowcount or 0) > 0
             row = db.execute("SELECT j.id,j.payload,j.agent FROM routing_jobs j LEFT JOIN routing_agent_turns t ON t.agent=j.agent WHERE j.status='queued' ORDER BY coalesce(t.turn,0),j.sequence LIMIT 1").fetchone()
             if row:
                 turn = db.execute("SELECT coalesce(max(turn),0)+1 FROM routing_agent_turns").fetchone()[0]
                 db.execute("INSERT INTO routing_agent_turns VALUES (?,?) ON CONFLICT(agent) DO UPDATE SET turn=excluded.turn", (row[2], turn))
                 db.execute("UPDATE routing_jobs SET status='running',started_at=? WHERE id=?", (now, row[0]))
+        if terminated:
+            self._notify_done()
         return row
 
     def _run(self):
@@ -211,6 +222,7 @@ class DecisionQueue:
                     error = "Decision cancelled" if cancelled else "Decision deadline expired"
                 db.execute("UPDATE routing_jobs SET status=?,result=?,error_code=?,error=?,finished_at=? WHERE id=?", (status, canonical(result) if result else None, code, error, time.time(), identifier))
             self.wake.set()
+            self._notify_done()
 
     def wait(self, identifier):
         while True:
@@ -219,4 +231,5 @@ class DecisionQueue:
                 if value["error_code"]:
                     raise HTTPException(value["error_code"], value["error"])
                 return value["result"] or value
-            time.sleep(0.025)
+            with self.done_cv:
+                self.done_cv.wait(timeout=0.5)

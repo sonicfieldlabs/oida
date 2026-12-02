@@ -62,7 +62,7 @@ AUDIBLE_CORRECTIVES = (
     "acoulogical-object-listening",
     "transductive-media-listening",
 )
-_SPEECH_CONTENT = {"voice", "transcribe"}
+_SPEECH_CONTENT = {"voice", "speech", "transcribe", "voice-speech-listening"}
 #: Below this an audio decision does not name an ear for the decider (oida.audio_decisions.CONFIDENT).
 AUDIO_CONFIDENT = 0.6
 _RELISTEN = {"relisten", "analyze"}

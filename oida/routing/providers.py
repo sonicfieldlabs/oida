@@ -150,7 +150,12 @@ class TextDecisionProvider:
         if locality != "local":
             from oida.routing.typesafe import external_state
 
-            payload = external_state(context)
+            payload = external_state(
+                context,
+                include_audio_route=bool(
+                    getattr(settings, "allow_external_audio_route", False)
+                ),
+            )
         else:
             from oida.reasoning.bounded import BOUNDED_CONTEXT, bound_evidence
 

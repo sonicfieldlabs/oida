@@ -69,6 +69,9 @@ class RoutingSettings(Strict):
     # Sending listening transcripts or memory metadata to an external decision
     # provider needs its own permission; audio permission alone is not it.
     allow_external_text: bool = False
+    # Optional opt-in: forward sanitized audio_route summary ({kind, confidence,
+    # primary_ear}) to external decision providers. Stripped by default.
+    allow_external_audio_route: bool = False
     limits: RoutingLimits = Field(default_factory=RoutingLimits)
 
     @model_validator(mode="after")

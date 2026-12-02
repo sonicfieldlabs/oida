@@ -463,7 +463,18 @@ def _read_current_record(workspace, identifier: str) -> dict:
 #: and the circuit annotations the akouo decider adds (layer, targeted ear, route, reasoning,
 #: alternative reading). Every other argument must equal the offered candidate's.
 NON_EXECUTABLE_ARGUMENTS = frozenset(
-    {"reason", "summary", "confidence", "findings", "layer", "ear", "route", "reasoning", "alternative_reading"}
+    {
+        "reason",
+        "summary",
+        "confidence",
+        "findings",
+        "layer",
+        "ear",
+        "route",
+        "reasoning",
+        "alternative_reading",
+        "audio_route",
+    }
 )
 
 
@@ -908,7 +919,7 @@ def routing_router(workspace, require_admin):
                     ((req.context.budget_scope_id or req.context.run_id) if req.context else None) or req.chain_id,
                     selected_settings.provider_id, selected_settings.model_id or getattr(selected, "pinned_model", None),
                     selected_settings.limits.max_cost_usd,
-                    deterministic=getattr(selected, "kind", None) == "rules",
+                    deterministic=getattr(selected, "kind", None) in {"rules", "router"},
                 )
                 answer = None
                 try:
