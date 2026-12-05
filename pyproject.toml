@@ -60,6 +60,7 @@ moss = [
 ]
 dev = [
   "pytest>=8.2",
+  "pytest-xdist>=3.6",
   "ruff>=0.15,<0.18",
   "twine>=7,<8",
 ]

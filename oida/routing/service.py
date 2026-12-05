@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import sqlite3
 import threading
@@ -177,8 +176,10 @@ class _BeforeRights:
 
 def _context_binding(req: RoutingRequest, *, execution: bool):
     if req.context:
-        workspace_id = os.getenv("LISTENINGSTACK_WORKSPACE_ID")
-        generation = os.getenv("LISTENINGSTACK_WORKSPACE_GENERATION")
+        from oida.workspace_compat import workspace_generation, workspace_id as resolve_workspace_id
+
+        workspace_id = resolve_workspace_id()
+        generation = workspace_generation()
         if workspace_id and req.context.workspace_id != workspace_id:
             raise HTTPException(409, "The decision belongs to another workspace")
         if execution and workspace_id and req.context.owner_generation != generation:

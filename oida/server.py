@@ -1219,8 +1219,14 @@ def create_app(
     )
     install_denial_handler(app)
 
-    workspace_id = os.getenv("LISTENINGSTACK_WORKSPACE_ID")
-    workspace_generation = os.getenv("LISTENINGSTACK_WORKSPACE_GENERATION")
+    from oida.workspace_compat import (
+        workspace_binding_headers,
+        workspace_generation as resolve_workspace_generation,
+        workspace_id as resolve_workspace_id,
+    )
+
+    workspace_id = resolve_workspace_id()
+    workspace_generation = resolve_workspace_generation()
     workspace_binding = hashlib.sha256(
         json.dumps(
             [
@@ -1246,11 +1252,10 @@ def create_app(
                 or request.method.upper() not in {"GET", "HEAD", "OPTIONS"}
             )
         ):
-            supplied = (
-                request.headers.get("x-centaur-workspace"),
-                request.headers.get("x-centaur-generation"),
-                request.headers.get("x-centaur-binding"),
-            )
+            try:
+                supplied = workspace_binding_headers(request.headers)
+            except ValueError:
+                supplied = None
             expected = (workspace_id, workspace_generation, workspace_binding)
             if supplied != expected:
                 return JSONResponse(
