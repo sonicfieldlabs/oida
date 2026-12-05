@@ -122,7 +122,11 @@ def _cached_audio_encoder(model, torch_module):
             return True
         if isinstance(a, torch_module.Tensor) and isinstance(b, torch_module.Tensor):
             return a.shape == b.shape and a.dtype == b.dtype and a.device == b.device and bool(torch_module.equal(a, b))
-        return a == b
+        try:
+            eq = a == b
+            return bool(eq)
+        except Exception:
+            return False
 
     def _same_call(args_a, kwargs_a, args_b, kwargs_b) -> bool:
         if len(args_a) != len(args_b) or set(kwargs_a) != set(kwargs_b):
@@ -182,43 +186,54 @@ class Jev:
         from qwen_audio_jev.hf import JevForAudioDecision
         from qwen_audio_jev.hf.processing_jev import JevProcessor
 
-        self.processor = JevProcessor.from_pretrained(self.checkpoint)
+        self.processor = JevProcessor.from_pretrained(self.checkpoint, local_files_only=True)
         # Load on CPU and move to the selected accelerator (CUDA / MPS) or stay on CPU.
+        load_dtype = self.torch.float32 if self.device == "cpu" else self.torch.bfloat16
         model = JevForAudioDecision.from_pretrained(
-            self.checkpoint, dtype=self.torch.bfloat16, device_map={"": "cpu"}, local_files_only=True,
+            self.checkpoint, dtype=load_dtype, device_map={"": "cpu"}, local_files_only=True,
             attn_implementation="sdpa",
         )  # fmt: skip
         self.model = model.to(self.device) if self.device != "cpu" else model
         self.loaded = True
         self._last_used = time.monotonic()
 
+    def unload_if_idle(self) -> bool:
+        """Unload weights only if still idle under the model lock (avoids TOCTOU race)."""
+        with self.lock:
+            if not self.loaded or (time.monotonic() - self._last_used) < self._idle_unload_seconds:
+                return False
+            return self._unload_locked()
+
+    def _unload_locked(self) -> bool:
+        was_loaded = self.loaded or self.model is not None
+        self.model = None
+        self.processor = None
+        self.loaded = False
+        gc.collect()
+        mps = getattr(self.torch, "mps", None)
+        if mps is not None and hasattr(mps, "empty_cache"):
+            try:
+                mps.empty_cache()
+            except Exception:
+                pass
+        cuda = getattr(self.torch, "cuda", None)
+        if cuda is not None and cuda.is_available():
+            try:
+                cuda.empty_cache()
+            except Exception:
+                pass
+        return was_loaded
+
     def unload(self) -> bool:
         """Release model and processor memory from GPU/MPS/CPU."""
         with self.lock:
-            was_loaded = self.loaded or self.model is not None
-            self.model = None
-            self.processor = None
-            self.loaded = False
-            gc.collect()
-            mps = getattr(self.torch, "mps", None)
-            if mps is not None and hasattr(mps, "empty_cache"):
-                try:
-                    mps.empty_cache()
-                except Exception:
-                    pass
-            cuda = getattr(self.torch, "cuda", None)
-            if cuda is not None and cuda.is_available():
-                try:
-                    cuda.empty_cache()
-                except Exception:
-                    pass
-            return was_loaded
+            return self._unload_locked()
 
     def _idle_loop(self) -> None:
         interval = min(15.0, max(1.0, self._idle_unload_seconds / 4.0))
         while not self._stop_watchdog.wait(interval):
             if self.loaded and (time.monotonic() - self._last_used) >= self._idle_unload_seconds:
-                self.unload()
+                self.unload_if_idle()
 
     def close(self) -> None:
         self._stop_watchdog.set()
@@ -276,9 +291,21 @@ def serve(jev, roots: list[Path], port: int) -> ThreadingHTTPServer:
                 },
             )
 
+        def _content_length(self) -> int | None:
+            raw = self.headers.get("Content-Length")
+            if raw is None or raw == "":
+                return 0
+            try:
+                value = int(raw)
+            except ValueError:
+                return None
+            return value if value >= 0 else None
+
         def do_POST(self):
             if self.path == "/unload":
-                length = int(self.headers.get("Content-Length") or 0)
+                length = self._content_length()
+                if length is None:
+                    return self._send(400, {"error": "invalid Content-Length"})
                 if length > MAX_BODY:
                     return self._send(413, {"error": "a request is at most 64 KiB"})
                 if length > 0:
@@ -287,7 +314,9 @@ def serve(jev, roots: list[Path], port: int) -> ThreadingHTTPServer:
                 return self._send(200, {"unloaded": unloaded, "loaded": bool(getattr(jev, "loaded", False))})
             if self.path != "/decide":
                 return self._send(404, {"error": "not found"})
-            length = int(self.headers.get("Content-Length") or 0)
+            length = self._content_length()
+            if length is None:
+                return self._send(400, {"error": "invalid Content-Length"})
             if not 0 < length <= MAX_BODY:
                 return self._send(413, {"error": "a request is at most 64 KiB"})
             try:

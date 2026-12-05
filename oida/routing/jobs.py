@@ -6,7 +6,6 @@ import contextvars
 import hashlib
 import json
 import sqlite3
-import os
 from datetime import datetime
 import threading
 import time
@@ -21,7 +20,14 @@ TERMINAL = {"complete", "failed", "cancelled", "expired", "interrupted"}
 
 
 def workspace_binding():
-    return canonical({key: os.getenv(key) for key in ("LISTENINGSTACK_WORKSPACE_ID", "LISTENINGSTACK_WORKSPACE_GENERATION")})
+    from oida.workspace_compat import workspace_generation, workspace_id
+
+    return canonical(
+        {
+            "LISTENINGSTACK_WORKSPACE_ID": workspace_id(),
+            "LISTENINGSTACK_WORKSPACE_GENERATION": workspace_generation(),
+        }
+    )
 
 
 def checkpoint():

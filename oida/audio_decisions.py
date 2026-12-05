@@ -23,8 +23,10 @@ from __future__ import annotations
 import json
 import math
 import os
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -71,10 +73,29 @@ ROUTES = {
 
 def configured_url() -> str | None:
     value = os.environ.get("OIDA_AUDIO_DECISIONS_URL", "").strip().rstrip("/")
-    return value if value.startswith(("http://127.0.0.1:", "http://localhost:")) else None
+    if not value:
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(value)
+        port = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname not in {"127.0.0.1", "localhost"}
+        or port is None
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in {"", "/"}
+        or parsed.query
+        or parsed.fragment
+    ):
+        return None
+    return f"http://{parsed.hostname}:{port}"
 
 
 _HEALTH: dict = {}
+_HEALTH_LOCK = threading.Lock()
 #: How long an answer about the model's health stands; the listening options are read often.
 HEALTH_SECONDS = 30.0
 
@@ -84,22 +105,29 @@ def health(url: str | None = None, *, timeout: float = 1.0) -> dict:
     url = url or configured_url()
     if not url:
         return {"configured": False, "available": False}
-    cached = _HEALTH.get(url)
-    if cached and time.monotonic() - cached[0] < HEALTH_SECONDS:
-        return dict(cached[1])
+    with _HEALTH_LOCK:
+        cached = _HEALTH.get(url)
+        if cached and time.monotonic() - cached[0] < HEALTH_SECONDS:
+            return dict(cached[1])
     try:
         value = _request(url + "/health", None, timeout)
         found = {"configured": True, "available": bool(value.get("ready")), "model": value.get("model"), "device": value.get("device")}
     except (OSError, ValueError):
         found = {"configured": True, "available": False}
-    _HEALTH[url] = (time.monotonic(), found)
+    with _HEALTH_LOCK:
+        _HEALTH[url] = (time.monotonic(), found)
     return dict(found)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
 
 
 def _request(url: str, body: dict | None, timeout: float) -> dict:
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     with opener.open(request, timeout=timeout) as response:
         value = json.loads(response.read(256 * 1024))
     if not isinstance(value, dict):
@@ -137,7 +165,8 @@ def unload_model(url: str | None = None, *, timeout: float = 2.0) -> bool:
     url = url or configured_url()
     if not url:
         return False
-    _HEALTH.pop(url, None)
+    with _HEALTH_LOCK:
+        _HEALTH.pop(url, None)
     try:
         _request(url + "/unload", {}, timeout)
         return True

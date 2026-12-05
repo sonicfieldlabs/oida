@@ -56,7 +56,11 @@ the bridge addressed to humans and to future machines.
 from __future__ import annotations
 
 import json
+import math
+import os
 import re
+import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -596,11 +600,22 @@ class CovenantEngine:
             return None, [{"rule": "do_not_reveal" if "location" in aspects else "do_not_retain", "subject": "location", "count": 1}]
         for rule in self.covenant.rules_for("coarsen"):
             if "location" in rule.get("subjects", []):
-                km = float(rule.get("args", {}).get("km", 1.0) or 1.0)
-                step = km / 111.32
+                try:
+                    km = float(rule.get("args", {}).get("km", 1.0) or 1.0)
+                except (TypeError, ValueError):
+                    km = 1.0
+                if not math.isfinite(km) or km <= 0:
+                    km = 1.0
+                lat = float(location["lat"])
+                lon = float(location["lon"])
+                lat_step = km / 111.32
+                cos_lat = max(math.cos(math.radians(lat)), 1e-6)
+                lon_step = lat_step / cos_lat
                 coarse = dict(location)
-                coarse["lat"] = round(round(float(location["lat"]) / step) * step, 6)
-                coarse["lon"] = round(round(float(location["lon"]) / step) * step, 6)
+                coarse_lat = round(round(lat / lat_step) * lat_step, 6)
+                coarse_lon = round(round(lon / lon_step) * lon_step, 6)
+                coarse["lat"] = max(-90.0, min(90.0, coarse_lat))
+                coarse["lon"] = max(-180.0, min(180.0, coarse_lon))
                 coarse["accuracy_m"] = max(float(location.get("accuracy_m") or 0.0), km * 1000.0)
                 coarse["label"] = f"{location.get('label') or 'location'} (coarsened to {km:g} km)".strip()
                 return coarse, [{"rule": "coarsen", "subject": "location", "count": 1}]
@@ -640,6 +655,21 @@ class CovenantStore:
         self.dir = Path(base) / "covenants"
         self.dir.mkdir(parents=True, exist_ok=True)
         self.pointer = self.dir / "active.txt"
+        self._lock = threading.RLock()
+
+    def _atomic_write(self, path: Path, text: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".covenant-", suffix=".tmp", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
     def _path(self, name: str) -> Path:
         safe = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-.") or "covenant"
@@ -648,39 +678,47 @@ class CovenantStore:
         return self.dir / safe
 
     def list(self) -> list[str]:
-        return sorted(path.stem for path in self.dir.glob("*.md"))
+        with self._lock:
+            return sorted(path.stem for path in self.dir.glob("*.md"))
 
     def read(self, name: str) -> str | None:
-        path = self._path(name)
-        return path.read_text(encoding="utf-8") if path.exists() else None
+        with self._lock:
+            path = self._path(name)
+            return path.read_text(encoding="utf-8") if path.exists() else None
 
     def save(self, name: str, text: str) -> Covenant:
         parsed = parse_covenant(text, fallback_name=name)
-        self._path(name).write_text(text, encoding="utf-8")
+        with self._lock:
+            self._atomic_write(self._path(name), text)
         return parsed
 
     def delete(self, name: str) -> bool:
-        path = self._path(name)
-        if not path.exists():
-            return False
-        if self.active_name() == name:
-            self.activate(None)
-        path.unlink()
-        return True
+        with self._lock:
+            path = self._path(name)
+            if not path.exists():
+                return False
+            active = self.active_name()
+            if active is not None and (active == name or self._path(active) == path):
+                self.activate(None)
+            path.unlink()
+            return True
 
     def activate(self, name: str | None) -> None:
-        if name is None:
-            self.pointer.unlink(missing_ok=True)
-            return
-        if not self._path(name).exists():
-            raise FileNotFoundError(f"no covenant named {name!r}")
-        self.pointer.write_text(name, encoding="utf-8")
+        with self._lock:
+            if name is None:
+                self.pointer.unlink(missing_ok=True)
+                return
+            path = self._path(name)
+            if not path.exists():
+                raise FileNotFoundError(f"no covenant named {name!r}")
+            self._atomic_write(self.pointer, path.stem)
 
     def active_name(self) -> str | None:
-        if not self.pointer.exists():
-            return None
-        name = self.pointer.read_text(encoding="utf-8").strip()
-        return name or None
+        with self._lock:
+            if not self.pointer.exists():
+                return None
+            name = self.pointer.read_text(encoding="utf-8").strip()
+            return name or None
 
     def active(self) -> Covenant | None:
         name = self.active_name()

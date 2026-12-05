@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import threading
 
 from akousma import new_id
 from akouo_contract.listening_profiles import (
@@ -68,8 +69,10 @@ class ListeningProfiles:
             os.close(descriptor)
         self.workspace_ref, self.actor_ref, self.clock = workspace_ref, actor_ref, clock
         self.material_terms = material_terms
-        self.conn = sqlite3.connect(self.path)
+        self._lock = threading.RLock()
+        self.conn = sqlite3.connect(self.path, timeout=15.0, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA busy_timeout=15000")
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript("""
             CREATE TABLE IF NOT EXISTS drafts (document_id TEXT PRIMARY KEY, bytes BLOB NOT NULL, sha256 TEXT NOT NULL);
@@ -86,17 +89,19 @@ class ListeningProfiles:
             )
 
     def close(self):
-        self.conn.close()
+        with self._lock:
+            self.conn.close()
 
     @contextmanager
     def transaction(self):
-        self.conn.execute("BEGIN IMMEDIATE")
-        try:
-            yield
-            self.conn.commit()
-        except BaseException:
-            self.conn.rollback()
-            raise
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+                self.conn.commit()
+            except BaseException:
+                self.conn.rollback()
+                raise
 
     def scope(self, path):
         from akouo_contract.listening_profiles import _scope
@@ -117,11 +122,12 @@ class ListeningProfiles:
         )
 
     def state(self):
-        state = json.loads(
-            self.conn.execute(
-                "SELECT state FROM lifecycle WHERE singleton=1"
-            ).fetchone()["state"]
-        )
+        with self._lock:
+            state = json.loads(
+                self.conn.execute(
+                    "SELECT state FROM lifecycle WHERE singleton=1"
+                ).fetchone()["state"]
+            )
         errors = state_errors(state)
         if errors:
             raise ValueError("Invalid stored lifecycle state: " + "; ".join(errors))
@@ -131,10 +137,11 @@ class ListeningProfiles:
         errors = state_errors(state)
         if errors:
             raise ValueError("Invalid lifecycle mutation: " + "; ".join(errors))
-        self.conn.execute(
-            "UPDATE lifecycle SET state=? WHERE singleton=1",
-            (json.dumps(state, ensure_ascii=False),),
-        )
+        with self._lock:
+            self.conn.execute(
+                "UPDATE lifecycle SET state=? WHERE singleton=1",
+                (json.dumps(state, ensure_ascii=False),),
+            )
 
     def save_draft(self, document_id, material: bytes, *, expected_sha256):
         from akouo_contract.listening_profiles import _bytes
@@ -158,9 +165,10 @@ class ListeningProfiles:
         )
 
     def draft(self, document_id):
-        row = self.conn.execute(
-            "SELECT bytes,sha256 FROM drafts WHERE document_id=?", (document_id,)
-        ).fetchone()
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT bytes,sha256 FROM drafts WHERE document_id=?", (document_id,)
+            ).fetchone()
         if row is None:
             raise KeyError(document_id)
         return dict(
@@ -238,9 +246,10 @@ class ListeningProfiles:
         return deepcopy(document)
 
     def resolve(self, revision_ref):
-        row = self.conn.execute(
-            "SELECT * FROM documents WHERE revision_ref=?", (revision_ref,)
-        ).fetchone()
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM documents WHERE revision_ref=?", (revision_ref,)
+            ).fetchone()
         if row is None:
             raise KeyError(revision_ref)
         doc, profile, material = (
@@ -275,7 +284,7 @@ class ListeningProfiles:
             issued_at=self.clock(),
             attestation="owner_declared",
         )
-        with self.conn:
+        with self._lock, self.conn:
             self.conn.execute(
                 "INSERT INTO authorities VALUES(?,?,1)", (ref, json.dumps(value))
             )
@@ -283,10 +292,11 @@ class ListeningProfiles:
 
     def verify_authority(self, request):
         self.scope(request["scope_path"])
-        row = self.conn.execute(
-            "SELECT declaration FROM authorities WHERE authority_ref=? AND active=1",
-            (request["authority_ref"],),
-        ).fetchone()
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT declaration FROM authorities WHERE authority_ref=? AND active=1",
+                (request["authority_ref"],),
+            ).fetchone()
         if row is None:
             return False
         grant = json.loads(row["declaration"])
@@ -518,7 +528,7 @@ class ListeningProfiles:
             retained["report_sha256"] = sha256(
                 json.dumps(report, ensure_ascii=False, sort_keys=True).encode()
             ).hexdigest()
-        with self.conn:
+        with self._lock, self.conn:
             self.conn.execute(
                 "INSERT INTO executions VALUES(?,?)",
                 (receipt["operation_ref"], json.dumps(retained, ensure_ascii=False)),
@@ -526,7 +536,7 @@ class ListeningProfiles:
         return deepcopy(receipt)
 
     def revoke_authority(self, authority_ref):
-        with self.conn:
+        with self._lock, self.conn:
             result = self.conn.execute(
                 "UPDATE authorities SET active=0 WHERE authority_ref=?",
                 (authority_ref,),
