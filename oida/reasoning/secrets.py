@@ -101,6 +101,8 @@ class MacOSKeychainSecretStore(SecretStore):
     def set(self, provider_id: str, value: str, name: str = "api_key") -> None:
         if not value:
             raise ValueError("secret value cannot be empty")
+        if any(ch in value for ch in ("\r", "\n", "\x00")):
+            raise ValueError("secret value cannot contain newline or NUL characters")
         # A trailing bare `-w` makes `security` prompt on a terminal. With no
         # terminal it does not read the answer from stdin: it stores an empty
         # password and exits 0, so the write looked successful and every read
@@ -174,6 +176,8 @@ class KeyringSecretStore(SecretStore):
     def set(self, provider_id: str, value: str, name: str = "api_key") -> None:
         if not value:
             raise ValueError("secret value cannot be empty")
+        if any(ch in value for ch in ("\r", "\n", "\x00")):
+            raise ValueError("secret value cannot contain newline or NUL characters")
         self._keyring.set_password(self.service, _account(provider_id, name), value)
 
     def delete(self, provider_id: str, name: str = "api_key") -> bool:
@@ -215,6 +219,8 @@ def default_secret_store() -> SecretStore:
 
 def _quote(value: str) -> str:
     """Quote one argument for `security -i`, which reads a command line."""
+    if any(ch in value for ch in ("\r", "\n", "\x00")):
+        raise ValueError("Keychain argument cannot contain newline or NUL characters")
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 

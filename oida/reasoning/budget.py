@@ -232,6 +232,8 @@ class BudgetLedger:
         ).hexdigest()
 
     def _db_init(self) -> None:
+        with self._read_db() as db:
+            db.execute("PRAGMA journal_mode=WAL")
         with self._db() as db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS configuration ("
@@ -267,16 +269,26 @@ class BudgetLedger:
 
     @property
     def trial_id(self) -> str:
-        with self._db() as db:
+        with self._read_db() as db:
             row = db.execute(
                 "SELECT value FROM metadata WHERE key='trial_id'"
             ).fetchone()
             return str(row[0])
 
     @contextmanager
+    def _read_db(self):
+        conn = sqlite3.connect(self.db_path, timeout=10)
+        try:
+            conn.execute("PRAGMA busy_timeout=10000")
+            yield conn
+        finally:
+            conn.close()
+
+    @contextmanager
     def _db(self):
         conn = sqlite3.connect(self.db_path, timeout=10)
         try:
+            conn.execute("PRAGMA busy_timeout=10000")
             conn.execute("BEGIN IMMEDIATE")
             yield conn
             conn.commit()
