@@ -1,0 +1,19 @@
+{
+  "about": "Workspace binding header cases every Listening Stack owner reads the same way. X-Khipu-* is canonical; X-Telar-* and X-Centaur-* stay readable; two spellings with different values fail closed. Header names are lower case, as an ASGI server presents them. The copies in each repository are identical; change them together.",
+  "version": 1,
+  "cases": [
+    {"name": "nothing", "headers": {}, "expect": [null, null]},
+    {"name": "canonical", "headers": {"x-khipu-workspace": "w", "x-khipu-generation": "g"}, "expect": ["w", "g"]},
+    {"name": "telar only", "headers": {"x-telar-workspace": "w", "x-telar-generation": "g"}, "expect": ["w", "g"]},
+    {"name": "centaur only", "headers": {"x-centaur-workspace": "w", "x-centaur-generation": "g"}, "expect": ["w", "g"]},
+    {"name": "canonical and centaur agree", "headers": {"x-khipu-workspace": "w", "x-centaur-workspace": "w", "x-khipu-generation": "g", "x-centaur-generation": "g"}, "expect": ["w", "g"]},
+    {"name": "all three agree", "headers": {"x-khipu-workspace": "w", "x-telar-workspace": "w", "x-centaur-workspace": "w", "x-khipu-generation": "g"}, "expect": ["w", "g"]},
+    {"name": "mixed spellings per field", "headers": {"x-centaur-workspace": "w", "x-khipu-generation": "g"}, "expect": ["w", "g"]},
+    {"name": "workspace only", "headers": {"x-khipu-workspace": "w"}, "expect": ["w", null]},
+    {"name": "canonical and centaur differ", "headers": {"x-khipu-workspace": "w", "x-centaur-workspace": "v", "x-khipu-generation": "g"}, "expect": "conflict"},
+    {"name": "canonical and telar differ", "headers": {"x-khipu-workspace": "w", "x-telar-workspace": "v"}, "expect": "conflict"},
+    {"name": "telar and centaur differ", "headers": {"x-telar-workspace": "w", "x-centaur-workspace": "v"}, "expect": "conflict"},
+    {"name": "generation differs", "headers": {"x-khipu-workspace": "w", "x-khipu-generation": "g", "x-centaur-generation": "h"}, "expect": "conflict"},
+    {"name": "values are not trimmed", "headers": {"x-khipu-workspace": "w", "x-centaur-workspace": "w "}, "expect": "conflict"}
+  ]
+}
