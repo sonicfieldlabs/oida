@@ -224,14 +224,14 @@ requires-dist = [
 
 [[package]]
 name = "akousma"
-version = "0.11.1"
-source = { path = "vendor/akousma-0.11.1-py3-none-any.whl" }
+version = "0.11.2"
+source = { path = "vendor/akousma-0.11.2-py3-none-any.whl" }
 dependencies = [
     { name = "jsonschema" },
     { name = "referencing" },
 ]
 wheels = [
-    { filename = "akousma-0.11.1-py3-none-any.whl", hash = "sha256:95316708691bbde33b2a33a35cf92ce5c883f986b155c02e4f03b076dfca7174" },
+    { filename = "akousma-0.11.2-py3-none-any.whl", hash = "sha256:8496f54976408139a5e90bfba4ecfff3732795340925605f228bdc0d99e16b9f" },
 ]
 
 [package.metadata]
@@ -244,8 +244,8 @@ provides-extras = ["dev"]
 
 [[package]]
 name = "akousmata"
-version = "0.10.2"
-source = { path = "vendor/akousmata-0.10.2-py3-none-any.whl" }
+version = "0.10.3"
+source = { path = "vendor/akousmata-0.10.3-py3-none-any.whl" }
 dependencies = [
     { name = "akouo-contract" },
     { name = "akousma" },
@@ -256,13 +256,13 @@ dependencies = [
     { name = "uvicorn" },
 ]
 wheels = [
-    { filename = "akousmata-0.10.2-py3-none-any.whl", hash = "sha256:9cb1cd274294199d6c400eda844f92aee0459cc93a22961cd76eac04c2c832f5" },
+    { filename = "akousmata-0.10.3-py3-none-any.whl", hash = "sha256:dd1cce85b691f0c13bb0ad4fafad898d40f5b618ddd6d0a8d31f705eab8878d8" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "akouo-contract", specifier = ">=0.13.2" },
-    { name = "akousma", specifier = ">=0.11.1" },
+    { name = "akousma", specifier = ">=0.11.2" },
     { name = "fastapi", specifier = ">=0.139" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27" },
     { name = "httpx2", marker = "extra == 'dev'", specifier = ">=2.12,<3" },
@@ -2531,7 +2531,7 @@ wheels = [
 
 [[package]]
 name = "sonicfield-oida"
-version = "0.19.0"
+version = "0.20.0"
 source = { editable = "." }
 dependencies = [
     { name = "akouo-contract" },
@@ -2575,8 +2575,8 @@ songid = [
 requires-dist = [
     { name = "accelerate", marker = "extra == 'moss'", specifier = ">=1.15.0" },
     { name = "akouo-contract", path = "vendor/akouo_contract-0.13.2-py3-none-any.whl" },
-    { name = "akousma", path = "vendor/akousma-0.11.1-py3-none-any.whl" },
-    { name = "akousmata", path = "vendor/akousmata-0.10.2-py3-none-any.whl" },
+    { name = "akousma", path = "vendor/akousma-0.11.2-py3-none-any.whl" },
+    { name = "akousmata", path = "vendor/akousmata-0.10.3-py3-none-any.whl" },
     { name = "anyio", specifier = ">=4.14.2,<5" },
     { name = "audioop-lts", marker = "python_full_version >= '3.13' and extra == 'songid'", specifier = ">=0.2.2" },
     { name = "fastapi", specifier = ">=0.139" },

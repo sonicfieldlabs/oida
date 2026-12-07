@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.20.0 — 2026-12-07
+
+Minor rather than patch because behaviour an owner can observe changed, though no route did: the
+route table is the same 272 routes with the same signatures, status codes and response models as
+0.19.0 (compared from the built app).
+
+- **Server reorganised.** `oida/server.py` is split into domain routers under `oida/routes/`
+  (listening, reasoning and conversation, models, admin, sessions and background work, generation
+  and memory, native AKOÚŌ live, gateway) and shared helpers. Routes, paths and answers are
+  unchanged.
+- **Workspace binding reads Khipu's canonical names.** The workspace id and generation come from
+  `KHIPU_WORKSPACE_*`, with `TELAR_*` and `LISTENINGSTACK_*` still read; requests are admitted with
+  `X-Khipu-*`, `X-Telar-*` or `X-Centaur-*`, and two spellings with different values are refused.
+  Routing jobs and decisions use the same reader.
+- **Covenant coarsening is true to its distance in longitude.** A `coarsen` rule on `location`
+  now widens the longitude step by the latitude, so a cell is the stated kilometres east-west as
+  well as north-south; before, longitude was coarsened by degrees and cells narrowed away from the
+  equator. Coarsened values are clamped to valid coordinates, and a non-numeric or non-positive
+  `km` falls back to 1 km. **A location coarsened by this version differs from one coarsened by
+  0.19.0 for the same input.** Covenant files and the active pointer are written atomically under
+  a lock.
+- **New refusals.** A provider secret containing a newline, carriage return or NUL is refused
+  before it reaches the Keychain or keyring. `OIDA_AUDIO_DECISIONS_URL` must be exactly
+  `http://127.0.0.1:<port>` or `http://localhost:<port>`; a path, query or credentials are refused
+  (the decision model then reads as not configured), and its requests no longer follow redirects.
+- **SQLite.** The reasoning budget ledger switches its database to WAL and waits up to 10 seconds
+  for a busy database; listening profiles wait up to 15 seconds and serialise access to their
+  connection.
+- **Jev worker.** Reads its processor from local files only, loads in float32 on CPU, and an idle
+  unload no longer races a request that has just started.
+- Vendored stack wheels: `akousma` 0.11.2 and `akousmata` 0.10.3 (`akouo-contract` 0.13.2
+  unchanged).
+
+Unit-tested (1,401 passed); not runtime-qualified with a model.
+
 ## 0.19.0 — 2026-12-01
 
 - **Routing & decision admission**:
