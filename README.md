@@ -2,7 +2,7 @@
 
 > **Public alpha · Open research release · Local-first · Open-source · Under active development**
 
-Oída (`0.19.0`; see [CHANGELOG.md](CHANGELOG.md) for release history) is a local listening
+Oída (`0.20.0`; see [CHANGELOG.md](CHANGELOG.md) for release history) is a local listening
 instrument and agentic gateway for sound files, microphones, system audio, streams, and primary
 inscriptions. It combines deterministic signal analysis with optional audio models, keeps
 observation separate from interpretation, and remembers a listening only when asked. A sound can
@@ -285,7 +285,7 @@ component for explicit cultivation handoffs.
 | [AKOÚŌ](https://github.com/sonicfieldlabs/akouo) | `akouo-contract 0.13.1` (pinned) / `akouo/v0.10` | Representation routes and complete-file scoped lifecycle beside the existing listening vocabulary and claim boundaries. |
 | [Earworm / Akousma](https://github.com/sonicfieldlabs/earworm) | `akousma 0.11.0` (pinned) / opt-in spec v1.9, listening circuits | Exact representation custody, current shared material uses and returns beside existing audio memory; listening circuits and run memory. |
 | [Akousmata](https://github.com/sonicfieldlabs/akousmata) | Pinned `akousmata 0.10.0` | Embedded library and private inscription reader with comparison, selected export and prepared returns; runs and circuits. |
-| OÍDA gateway | `sonicfield-oida 0.19.0` / `oida/gateway/v0.6` plus `oida/representation-execution/v1` | Versioned primary-text execution and adoption alongside existing REST, MCP, audio and host-perception paths. |
+| OÍDA gateway | `sonicfield-oida 0.20.0` / `oida/gateway/v0.6` plus `oida/representation-execution/v1` | Versioned primary-text execution and adoption alongside existing REST, MCP, audio and host-perception paths. |
 | [GERM](https://github.com/sonicfieldlabs/germ) | Optional owner; no version pinned | Explicit sound, prompt, and lineage handoff when separately installed and enabled; exact environment/owner qualification is separate. |
 | [Algophony](https://github.com/sonicfieldlabs/algophony) | Integration; no version pinned | Batch evaluation can consume the same AKOÚŌ reports and Earworm context. |
 | [ORAM](https://github.com/sonicfieldlabs/oram) | No version pinned | ORAM recordings and exports can be listened and remembered through the normal file surface; no special adapter is required. |
