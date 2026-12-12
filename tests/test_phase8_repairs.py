@@ -128,7 +128,13 @@ def test_retained_expansion_rechecks_current_covenant(tmp_path, monkeypatch):
     page = client.get("/listening/results/" + identifier)
     assert page.status_code == 200, page.text
     assert len(page.content) <= 20 * 1024
+    summary_url = f"/listening/results/{identifier}?response_mode=summary"
+    summary = client.get(summary_url)
+    assert summary.status_code == 200 and len(summary.content) <= MAX_SUMMARY_BYTES
+    assert summary.json()["listening_event"]["id"] == identifier
+    assert client.get(summary_url + "&offset=2").status_code == 422
     policy = client.put("/covenant", json=dict(name="page-policy", text="# Audit\n## rules\n- do not reveal: transcript\n", activate=True))
     assert policy.status_code == 200, policy.text
     assert policy.json()["parsed"]["rules"], policy.json()
     assert client.get("/listening/results/" + identifier).status_code == 423
+    assert client.get(summary_url).status_code == 423

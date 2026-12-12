@@ -278,6 +278,33 @@ async def oida_route(
 
 
 @MCP.tool(structured_output=True)
+async def harvest_isolate_sound(request_id:str,operation:Literal["harvest","stems","enhance"],
+    source:str,sha256:str,seconds:float,grant:Literal["derive-and-retain"],model:str="mock",
+    prompt:str="",start:float=0,count:int=2,listen_role:str|None=None,
+    anchors:list[tuple[Literal["+","-"],float,float]]|None=None,consent_granted:bool=False) -> dict[str,Any]:
+    """Request a GERM output group only with explicit permission to derive and retain the source. Mock outputs test routing only. Optional listen_role rechecks the derivative in Oída."""
+    return await asyncio.to_thread(post_json,_server(),"/process/handoff",dict(
+        request_id=request_id,operation=operation,source=source,sha256=sha256,seconds=seconds,
+        grant=grant,model=model,prompt=prompt,start=start,count=count,listen_role=listen_role,
+        anchors=anchors or [],consent_granted=consent_granted),800)
+
+
+@MCP.tool(structured_output=True)
+async def oida_listen_deep(path: str, task: Literal["audio_flamingo","music_flamingo","omni_3b","omni_7b"], deployment: str, question: str, remember: bool=False) -> dict[str, Any]:
+    """Ask one admitted local listener about an authorized audio excerpt. Respect refusal and uncertainty."""
+    return await asyncio.to_thread(post_json,_server(),"/gateway/listen",dict(
+        path=path,route_preset="signal",response_mode="full",specialist_tasks=[task],
+        specialist_deployments={task:deployment},focus_question=question,remember=remember))
+
+
+@MCP.tool(structured_output=True)
+async def oida_listen_bioacoustics(path: str, deployment: str, hop_seconds: float=5) -> dict[str, Any]:
+    """Analyze an authorized field excerpt with an admitted Perch deployment. Taxa are hypotheses."""
+    return await asyncio.to_thread(post_json,_server(),"/bioacoustics",dict(
+        path=path,deployment=deployment,hop_seconds=hop_seconds))
+
+
+@MCP.tool(structured_output=True)
 async def oida_listen(
     path: str,
     route_preset: str = "basic",

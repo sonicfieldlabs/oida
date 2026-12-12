@@ -331,3 +331,48 @@ def test_deployment_selection_for_an_unselected_task_is_invalid(tmp_path):
             asset_id="a",
             deployments={"tag_events": "efficientat-mn04"},
         )
+
+
+def test_judge_routes_consent_reference_and_thresholds(tmp_path, monkeypatch):
+    from fastapi import FastAPI, HTTPException
+    from fastapi.testclient import TestClient
+    from types import SimpleNamespace
+    import base64
+    from oida.routes.analysis import build_router
+    from akousmata_app.acoustic import api
+
+    path = tmp_path / "tone.wav"
+    sf.write(path,np.sin(np.arange(16000)*0.01),16000)
+    ref = dict(id="record:test", path=str(path), sha256=digest(path))
+    monkeypatch.setattr(api, "service", lambda: SimpleNamespace(
+        catalog=SimpleNamespace(inventory=lambda: {"record:test":ref})))
+    policy = SimpleNamespace(engine=lambda: None)
+    def preflight(*args):
+        if policy.engine():
+            raise HTTPException(423,"blocked")
+    calls = []
+    def execute(*args, **kwargs):
+        calls.append(kwargs)
+        return [dict(status="complete", peak_memory_mib=80, evidence=dict(deployment_id="test",model_revision="a"*40,
+            limitations=[],view={},result=dict(hypotheses=[dict(ovrl=1.1)], status="complete")))]
+    app = FastAPI()
+    app.include_router(build_router(SimpleNamespace(execute=execute),SimpleNamespace(run=lambda i,cb:cb()), policy, preflight))
+    client=TestClient(app)
+    data=dict(wav_base64=base64.b64encode(path.read_bytes()).decode(), threshold=2.0)
+    url="/judge/speech-quality"
+    assert client.post(url,json={**data,"metrics":["snr"]}).status_code == 422
+    assert client.post(url,json={**data,"metrics":["si_sdr"],"reference_asset_id":"record:test"}).status_code == 422
+    assert not calls
+    result=client.post(url,json={**data,"metrics":["snr"],"reference_asset_id":"record:test","aligned":True}).json()
+    assert result["recommendation"]=="review_enhancement" and result["reference_sha256"] == digest(path)
+    assert result["metrics_db"]["snr"] is None
+    assert client.post(url,json={**data,"model_id":"mock"}).json()["recommendation"]=="undetermined"
+    assert len(calls)==1
+    from oida.routes import analysis
+    from oida.accountable import refusal_outcome
+    policy.engine=lambda: True
+    monkeypatch.setattr(analysis,"decision_first_refusal",lambda **kw:refusal_outcome(
+        perception_path="oida_owned", subject="file",reason="blocked",gate="input",covenant=None,remember_requested=False))
+    blocked = client.post(url,json=data).json()
+    assert blocked["contract"]=="oida/route-outcome/v0.1" and "scores" not in blocked
+    assert len(calls)==1

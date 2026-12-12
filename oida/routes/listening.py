@@ -356,10 +356,20 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
             )
         from akouo_contract.listening_tasks import compound_listening_routes
 
+        import os
+        from oida.specialist_contract import MAX_SPECIALISTS, SPECIALIST_TASKS
+
         return dict(
             models=models,
             engine=engine_status(),
             specialist_tasks=specialists.options(),
+            processing_handoff=bool(os.getenv("OIDA_GERM_URL") and os.getenv("OIDA_GERM_OUTPUT_ROOT")),
+            specialist_registry={
+                "contract": "oida/listening-specialists/v1",
+                "tasks": SPECIALIST_TASKS,
+                "max_tasks": MAX_SPECIALISTS,
+                "evaluations": ["speech_quality", "aesthetics"],
+            },
             compound_routes=compound_listening_routes(),
             route_presets=_with_auto_route(akouo_manifest()["route_presets"], decisions := audio_health()),
             audio_decisions=decisions,
@@ -394,6 +404,8 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
 
         if req.passes is not None and len(set(req.passes)) != len(req.passes):
             raise HTTPException(400, "Duplicate explicit pass")
+        if req.visual and (len(req.specialist_tasks)!=1 or req.specialist_tasks[0] not in {"omni_3b","omni_7b"}):
+            raise HTTPException(400,"Select one local Omni deployment for an explicit visual reference")
         if len(req.specialist_tasks) != len(set(req.specialist_tasks)):
             raise HTTPException(400, "Duplicate specialist task")
         if set(req.specialist_deployments) - set(req.specialist_tasks):
@@ -688,10 +700,13 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                         asset_id=segment.id,
                         covenant=covenant_engine,
                         source_sha256=segment.data_ref.sha256,
+                        deep_options=dict(hop=req.hop_seconds,vectors=req.vectors,spatial=req.spatial,
+                            question=req.focus_question,visual=req.visual.model_dump() if req.visual else None),
                         speech_options={
                             "vad": req.speech_vad,
                             "alignment": req.speech_alignment,
                             "language": req.speech_language,
+                            "task": req.speech_task,
                         },
                         deployments=req.specialist_deployments,
                     )
@@ -967,6 +982,10 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                             "capture_trigger": "manual-file-window",
                         }
                     )
+                    if req.library_parent_sound_id:
+                        # Preserve the caller's sound reference alongside the independently
+                        # measured bytes even when no extra Library copy is retained.
+                        metadata = {**metadata, "declared_parent_sound_id": req.library_parent_sound_id}
                     return gateway_listen_impl(request, file_window=metadata)
             except (ValueError, RuntimeError) as exc:
                 raise HTTPException(400, str(exc)) from exc

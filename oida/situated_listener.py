@@ -10,6 +10,7 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from oida.specialist_contract import MAX_SPECIALISTS, ListeningTask
 from oida.contracts import now_iso
 from oida.owner_journal import canonical
 from oida.reasoning.contracts import ProviderRequest
@@ -171,7 +172,7 @@ class Move(Strict):
     action: Literal["stop", "relisten", "continue", "branch", "generate"]
     reason: str = Field(min_length=1, max_length=1000)
     evidence_refs: list[str] = Field(min_length=1, max_length=12)
-    analysis_tasks: list[Literal["tag_events", "track_beats", "transcribe"]] | None = Field(default=None, max_length=3)
+    analysis_tasks: list[ListeningTask] | None = Field(default=None, max_length=MAX_SPECIALISTS)
     segment: SegmentSelection | None = None
     source_key: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     query: str | None = Field(default=None, max_length=180)
@@ -196,7 +197,7 @@ class Decide(Strict):
     settings: Settings | None = None
     comparison_ids: list[str] = Field(default_factory=list, max_length=7)
     choices: list[Choice] = Field(default_factory=list, max_length=20)
-    available_analysis: list[Literal["tag_events", "track_beats", "transcribe"]] = Field(default_factory=list, max_length=3)
+    available_analysis: list[ListeningTask] = Field(default_factory=list, max_length=9)
     retained_seconds: float | None = Field(default=None, gt=0, le=86400)
     allowed_actions: list[
         Literal["stop", "relisten", "continue", "branch", "generate"]

@@ -83,8 +83,11 @@ def test_a_generation_stopped_by_the_deadline_is_discarded(loaded):  # noqa: F81
             engine.generate("fixture.wav", "fixture", get_recipe("caption_dense").settings)
 
 
-def test_waiting_for_the_engine_is_bounded_by_the_deadline(loaded):  # noqa: F811
+def test_waiting_for_the_engine_is_bounded_by_the_deadline(loaded, monkeypatch):  # noqa: F811
     engine, _, state = loaded
+    # Even an empty pool forces eviction on failed admission. Reserving first
+    # could deadlock the timeout handler on the already busy device.
+    monkeypatch.setattr(engine, "_resident", lambda *_: pytest.fail("reserved before device admission"))
     engine._lock.acquire()
     try:
         with controlled(Control(deadline_at=time.time() + 1.2)):

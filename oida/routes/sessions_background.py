@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 
+from typing import Literal
+
 from fastapi import APIRouter, HTTPException, Query
 
 from oida.privacy import redact_event_audio_for_policy
@@ -81,8 +83,14 @@ def build_router(ctx) -> APIRouter:
         return {"cancelled": bool(request), "capture_request": request}
 
     @router.get("/listening/results/{identifier}")
-    def retained_result_endpoint(identifier: str, offset: int = Query(0, ge=0), limit: int = Query(4096, ge=1, le=4096), sha256: str | None = None):
-        from oida.listening_response import result_page
+    def retained_result_endpoint(
+        identifier: str,
+        offset: int = Query(0, ge=0),
+        limit: int = Query(4096, ge=1, le=4096),
+        sha256: str | None = None,
+        response_mode: Literal["page", "summary"] = "page",
+    ):
+        from oida.listening_response import compact_listening_result, result_page
         from oida.reasoning.evidence import covenant_blocks_untyped_prose
         event = find_listening_event(identifier)
         if event is None:
@@ -91,6 +99,11 @@ def build_router(ctx) -> APIRouter:
         if background.config.incognito or event.get("privacy_mode") == "incognito" or covenant_blocks_untyped_prose(event.get("covenant")):
             raise HTTPException(423, "Current privacy or covenant prevents whole-result expansion")
         event = redact_event_audio_for_policy(event, str(event.get("raw_audio_policy") or "external_ref"))
+        if response_mode == "summary":
+            if offset or limit != 4096 or sha256 is not None:
+                raise HTTPException(422, "Pagination parameters require page mode")
+            projected = compact_listening_result(event)["listening_event"]
+            return {"response_mode": "summary", "listening_event": projected}
         try:
             return result_page(event, offset=offset, limit=limit, expected_sha256=sha256)
         except ValueError as exc:

@@ -20,10 +20,15 @@ import time
 from uuid import uuid4
 
 from akousma.deployments import DeploymentRegistry
+from akousma.residency import ResidentPool
 from oida.operation_control import checkpoint
 from oida.pass_provenance import WeightHashCache
 
+from oida.specialists import deep
+
 TASKS = {
+    **{k:v[:2] for k,v in deep.PROFILES.items()},
+    "aesthetics": ("audiobox-aesthetics", "Audiobox · uncalibrated estimates"),
     "transcribe": ("qwen3-asr-06b", "Qwen3 ASR · 0.6B (MLX 4-bit)"),
     "tag_events": ("efficientat-mn04", "EfficientAT · mn04_as"),
     "track_beats": ("beat-this-small", "Beat This! · small0"),
@@ -31,7 +36,13 @@ TASKS = {
 }
 
 
-def worker_path(task):
+def worker_path(task, adapter=None):
+    if task in deep.PROFILES:
+        return Path(__file__).with_name("deep_worker.py")
+    if task == "transcribe" and adapter == "openai-whisper":
+        return Path(__file__).with_name("whisper_worker.py")
+    if task == "aesthetics":
+        return Path(__file__).with_name("aesthetics_worker.py")
     if task == "transcribe":
         return Path(__file__).with_name("speech_worker.py")
     if task == "speech_quality":
@@ -50,6 +61,7 @@ def digest(path):
 class Specialists:
     def __init__(self, config_path=None):
         self.registry = DeploymentRegistry("oida")
+        self.residents = ResidentPool("oida")
         self.entries = {}  # (task, deployment id) -> entry
         self.defaults = {}  # task -> deployment id (first admitted wins)
         self.errors = {}
@@ -59,7 +71,7 @@ class Specialists:
         if config_path is None:
             config_path = os.environ.get("OIDA_SPECIALISTS_CONFIG")
         configs = []
-        for path in [config_path, os.environ.get("OIDA_SPEECH_CONFIG")]:
+        for path in [config_path, os.environ.get("OIDA_SPEECH_CONFIG"), os.environ.get("OIDA_JUDGES_CONFIG"), os.environ.get("OIDA_DEEP_CONFIG")]:
             if not path:
                 continue
             try:
@@ -75,15 +87,21 @@ class Specialists:
                 )
         for entry in configs:
             task = entry.get("task", "unknown")
-            manifest_id = (entry.get("manifest") or {}).get("id") or entry.get(
-                "deployment_id"
-            )
+            if not isinstance(task, str) or not isinstance(entry.get("manifest"), dict):
+                self.errors["configuration"] = "Invalid specialist deployment"
+                continue
+            manifest_id = entry["manifest"].get("id") or entry.get("deployment_id")
             key = (task, manifest_id)
             try:
-                if manifest_id is None:
+                entry.pop("_fixture", None)
+                if not isinstance(manifest_id, str) or not manifest_id:
                     raise ValueError("Deployment identity missing")
                 if task not in TASKS:
                     raise ValueError("Unknown specialist task")
+                if task == "transcribe" and entry["manifest"]["adapter"] == "openai-whisper":
+                    entry.setdefault("adapter", "openai-whisper")
+                elif entry["manifest"].get("profile") and entry["manifest"]["adapter"] != TASKS[task][0]:
+                    raise ValueError("Unrecognized deployment adapter")
                 if key in self.entries:
                     raise ValueError("Duplicate specialist deployment")
                 # A deployment names its own adapter identity; the task's
@@ -91,22 +109,33 @@ class Specialists:
                 # single-deployment manifests verify unchanged.
                 entry.setdefault("adapter", TASKS[task][0])
                 self.registry.register_adapter(
-                    manifest_id, [task], verify=lambda e=entry: self.verify(e)
+                    manifest_id, [task], verify=lambda _manifest, e=entry: self.verify(e)
                 )
                 self.registry.admit(entry["manifest"])
                 self.entries[key] = entry
                 self.defaults.setdefault(task, manifest_id)
-            except (ValueError, KeyError, TypeError) as exc:
+            except (ValueError, KeyError, TypeError, OSError) as exc:
                 self.errors[task] = f"Specialist not admitted: {type(exc).__name__}"
+
+        deep.install_mocks(self)
 
     def verify(self, entry):
         try:
+            if entry["task"] in deep.PROFILES:
+                if entry["repository"].startswith("mock-"):
+                    return [] if entry["manifest"]["id"]=="mock-"+TASKS[entry["task"]][0] and entry.get("_fixture") is True else ["Synthetic deployment unavailable"]
+                deep.verify(entry)
             expected_adapter = entry.get("adapter") or TASKS[entry["task"]][0]
             if entry["manifest"]["adapter"] != expected_adapter:
                 return ["Adapter identity mismatch"]
+            if expected_adapter == "openai-whisper" and (
+                entry["task"] != "transcribe" or entry["repository"] not in
+                {"openai/whisper-small", "openai/whisper-medium"}
+            ):
+                return ["Expected multilingual Whisper small or medium"]
             files = entry["files"]
             required = [
-                str(worker_path(entry["task"])),
+                str(worker_path(entry["task"], expected_adapter)),
                 entry["checkpoint"],
                 entry["receipt"],
                 entry["license"],
@@ -122,7 +151,7 @@ class Specialists:
             manifest = entry["manifest"]
             if manifest["components"][0]["sha256"] != files[entry["checkpoint"]]:
                 return ["Checkpoint manifest mismatch"]
-            if manifest["runtime_revision"] != files[str(worker_path(entry["task"]))]:
+            if manifest["runtime_revision"] != files[str(worker_path(entry["task"], expected_adapter))]:
                 return ["Worker revision mismatch"]
             if (
                 manifest["license_review"] != files[entry["license"]]
@@ -135,6 +164,8 @@ class Specialists:
                 or report["checkpoint_sha256"] != files[entry["checkpoint"]]
             ):
                 return ["Measurements belong to different artifacts"]
+            if "profile" in manifest and report.get("environment_sha256") != files[entry["environment_lock"]]:
+                return ["Worker environment mismatch"]
             if report["max_input_seconds"] < manifest["max_input_seconds"]:
                 return ["Requested duration not measured"]
             if report.get("status") != "passed" or report.get("task") != entry["task"]:
@@ -160,8 +191,20 @@ class Specialists:
                     dict(
                         id=deployment_id[1],
                         available=not problems,
+                        adapter=entry.get("adapter", identifier),
+                        tasks=[task, "translate"] if entry.get("adapter") == "openai-whisper" else [task],
                         default=deployment_id[1] == self.defaults.get(task),
-                        detail="Local specialist · verified artifacts"
+                        profile=entry["manifest"].get("profile"),
+                        simulated=bool(entry.get("_fixture")),
+                        validated=not problems and not entry.get("_fixture"),
+                        runtime_revision=entry["manifest"].get("runtime_revision"),
+                        revision=(entry["manifest"].get("components") or [{}])[0].get("revision"),
+                        max_input_seconds=entry["manifest"].get("max_input_seconds"),
+                        measured_peak_memory_mib=entry["manifest"].get("measured_peak_memory_mib"),
+                        license_review=entry["manifest"].get("license_review"),
+                        detail=("Synthetic routing fixture" if entry.get("_fixture") else
+                            "Local specialist · noncommercial research" if entry["manifest"].get("profile",{}).get("commercial_ok") is False
+                            else "Local specialist · verified artifacts")
                         if not problems
                         else "; ".join(problems),
                     )
@@ -212,6 +255,7 @@ class Specialists:
         covenant=None,
         source_sha256=None,
         speech_options=None,
+        deep_options=None,
         deployments=None,
     ):
         if len(tasks) != len(set(tasks)) or any(t not in TASKS for t in tasks):
@@ -232,9 +276,10 @@ class Specialists:
         for task in tasks:
             checkpoint()
             selected = self._entry_for(task, deployments.get(task))
+            whisper = selected and selected.get("adapter") == "openai-whisper"
             item = dict(
                 task=task,
-                model=TASKS[task][1],
+                model=selected["repository"] if selected and (whisper or task in deep.PROFILES) else TASKS[task][1],
                 deployment_id=selected["manifest"]["id"]
                 if selected
                 else deployments.get(task),
@@ -243,6 +288,7 @@ class Specialists:
             if covenant is not None and (
                 covenant.covenant.rules_for("ignore")
                 or covenant.covenant.rules_for("do_not_reveal")
+                or (task in deep.PROFILES and covenant.forbids_speech())
             ):
                 results.append(
                     dict(
@@ -270,9 +316,21 @@ class Specialists:
                 continue
             entry = selected
             if task == "transcribe":
-                entry = {**entry, "request_options": speech_options or {}}
+                options = dict(speech_options or {})
+                if options.get("task") == "translate" and not whisper:
+                    results.append(dict(**item, status="unavailable", reason="Translation requires multilingual Whisper"))
+                    continue
+                if not whisper:
+                    options.pop("task", None)
+                entry = {**entry, "request_options": options}
             try:
+                if task in deep.PROFILES:
+                    entry={**entry, "request_options":deep.options(task,entry,deep_options or {})}
                 value = self.run_worker(path, task, entry)
+                if task in deep.PROFILES:
+                    value["result"].update(runtime_revision=entry["manifest"]["runtime_revision"],
+                      checkpoint_rev=entry["manifest"]["components"][0]["revision"],source_sha256=expected_hash,
+                      model_id=entry["repository"])
                 if value["source_sha256"] != expected_hash:
                     raise ValueError("Specialist analyzed a different source")
                 manifest = self.registry.require(
@@ -303,10 +361,10 @@ class Specialists:
                     if value["result"]["status"] == "undetermined"
                     else "model_hypothesis",
                     confidence_kind="not_provided"
-                    if task == "transcribe"
+                    if task == "transcribe" or task in deep.PROFILES and task!="bioacoustics"
                     else "uncalibrated_score",
                     result=value["result"],
-                    limitations=value["limitations"],
+                    limitations=value.get("limitations", value["result"].get("limitations", [])),
                 )
                 self.registry.validate_result(manifest["id"], evidence)
                 frame = dict(
@@ -346,7 +404,8 @@ class Specialists:
         import soundfile as sf
 
         duration = sf.info(path).duration
-        # registry.require invokes the registered verify() callback for this entry.
+        if self.verify(entry):
+            raise ValueError("Specialist artifacts changed after admission")
         self.registry.require(entry["manifest"]["id"], task, duration)
         if not self.waiters.acquire(blocking=False):
             raise RuntimeError("Specialist queue full; retry later")
@@ -363,6 +422,10 @@ class Specialists:
                 tmp = Path(tmp)
                 request = tmp / "request.json"
                 output = tmp / "output.json"
+                if task in deep.PROFILES:
+                    deep.stage_visual(entry["request_options"],tmp)
+                    if task=="bioacoustics" and duration>5 and (entry["request_options"]["vectors"] or entry["request_options"]["spatial"]):
+                        raise ValueError("Select up to five seconds to return raw tensors")
                 request.write_text(
                     json.dumps(
                         dict(
@@ -389,17 +452,21 @@ class Specialists:
                 from akousma.resource_admission import heavy_lease
 
                 with ExitStack() as stack:
-                    if task == "transcribe":
+                    if task == "transcribe" or (task in deep.PROFILES and not entry.get("_fixture")):
                         stack.enter_context(
                             heavy_lease(
-                                "oida", "transcribe", timeout=120, checkpoint=checkpoint
+                                "oida", task, timeout=120, checkpoint=checkpoint
                             )
                         )
+                    stack.enter_context(self.residents.use(
+                        entry["manifest"]["id"], max(entry["manifest"]["measured_peak_memory_mib"],
+                            1024*entry["manifest"].get("profile", {}).get("est_ram_gb", 0)),
+                        checkpoint=checkpoint))
                     log = stack.enter_context((tmp / "stderr").open("w+"))
                     process = subprocess.Popen(
                         [
                             entry["python"],
-                            str(worker_path(task)),
+                            str(worker_path(task, entry.get("adapter"))),
                             str(request),
                             str(output),
                         ],
@@ -412,7 +479,7 @@ class Specialists:
                     try:
                         worker_started = time.monotonic()
                         deadline = worker_started + (
-                            300 if task == "transcribe" else 60
+                            900 if task in deep.PROFILES else 300 if task == "transcribe" else 60
                         )
                         while process.poll() is None:
                             checkpoint()
@@ -426,7 +493,7 @@ class Specialists:
                             raise RuntimeError(
                                 f"{task} worker failed (exit {process.returncode}); other evidence retained"
                             )
-                        if output.stat().st_size > 256 * 1024:
+                        if output.stat().st_size > (1024 if task=="bioacoustics" else 256) * 1024:
                             raise RuntimeError("Specialist output exceeds limit")
                         value = json.loads(output.read_text())
                         if (
@@ -436,6 +503,7 @@ class Specialists:
                             raise RuntimeError(
                                 "Source changed during specialist analysis"
                             )
+                        self.residents.observe(entry["manifest"]["id"],value["peak_memory_mib"])
                         value["wall_seconds"] = time.monotonic() - worker_started
                         return value
                     finally:

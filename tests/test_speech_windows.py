@@ -148,5 +148,20 @@ def test_malformed_optional_speech_configuration_does_not_disable_owner(
     runtime = Specialists("missing")
     # T5 adds the speech_quality lane; a malformed config must leave every
     # lane reported with its own unavailable reason.
-    assert len(runtime.options()) == 4
+    assert {option["id"] for option in runtime.options()} == {"aesthetics", "tag_events", "track_beats", "transcribe", "speech_quality","bioacoustics","audio_flamingo","music_flamingo","omni_3b","omni_7b"}
     assert all(not option["available"] for option in runtime.options())
+
+def test_multilingual_segment_boundaries_and_abstention():
+    from oida.specialists.whisper_worker import transcript
+    from oida.specialists.speech_validation import validate_transcript
+    for task, text in [("transcribe", "Está lloviendo"), ("translate", "It's raining")]:
+        result = transcript(dict(language="es", segments=[
+            dict(start=0, end=1, text=text),
+            dict(start=1, end=2, text="noise", no_speech_prob=.99),
+        ]), 2, task)
+        validate_transcript(result, 2)
+        assert result["text"] == text
+        assert result["target_language"] == ("en" if task == "translate" else "es")
+        empty = transcript({}, 1, task)
+        validate_transcript(empty, 1)
+        assert empty["status"] == "undetermined"

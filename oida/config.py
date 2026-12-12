@@ -164,14 +164,8 @@ def load_config(
     moss_repo = _optional_path(
         _env("OIDA_MOSS_AUDIO_REPO", "HMM_MOSS_AUDIO_REPO", "AEAR_MOSS_AUDIO_REPO")
     ) or (DEFAULT_MOSS_REPO if DEFAULT_MOSS_REPO.exists() else None)
-    hf_hub_offline = _truthy_env("HF_HUB_OFFLINE")
-    allow_hf_hub = (
-        _truthy_env("OIDA_ALLOW_HF_HUB")
-        or _truthy_env("HMM_ALLOW_HF_HUB")
-        or _truthy_env("AEAR_ALLOW_HF_HUB")
-    )
-    if hf_hub_offline:
-        allow_hf_hub = False
+    hf_hub_offline = True
+    allow_hf_hub = False
     instruct = _model_value(
         _env(
             "OIDA_MOSS_INSTRUCT_MODEL",
@@ -196,7 +190,7 @@ def load_config(
         "OIDA_ENGINE_PROFILE",
         "HMM_ENGINE_PROFILE",
         "AEAR_ENGINE_PROFILE",
-        default="mac-mps",
+        default="stub",
     )
     default_chunk = "45" if resolved_profile == "mac-mps" else "600"
     chunk_seconds = _positive_float(
@@ -239,14 +233,7 @@ def load_config(
             "AEAR_MOSS_RESIDENT",
             default="single",
         ),
-        # first-set name wins, like every other setting; an AND-chain would let
-        # a leftover legacy HMM_/AEAR_MOSS_PREWARM=0 override OIDA_MOSS_PREWARM=1
-        prewarm=_env(
-            "OIDA_MOSS_PREWARM", "HMM_MOSS_PREWARM", "AEAR_MOSS_PREWARM", default="1"
-        )
-        .strip()
-        .lower()
-        in {"1", "true", "yes", "on"},
+        prewarm=False,
         moss_chunk_seconds=chunk_seconds,
         allow_hf_hub=allow_hf_hub,
         hf_hub_offline=hf_hub_offline,

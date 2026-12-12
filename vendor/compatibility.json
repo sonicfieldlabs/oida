@@ -13,22 +13,22 @@
     },
     {
       "distribution": "akousma",
-      "version": "0.11.2",
-      "wheel": "vendor/akousma-0.11.2-py3-none-any.whl",
-      "sha256": "8496f54976408139a5e90bfba4ecfff3732795340925605f228bdc0d99e16b9f",
+      "version": "0.11.3",
+      "wheel": "vendor/akousma-0.11.3-py3-none-any.whl",
+      "sha256": "b9049b4b4a61821472eee20afbacfc007bd8cca80e6f54a6cb67ec193ed2e20c",
       "source_repository": "earworm",
       "base_commit": "9acdb0c66c633289c32191a2cfd083459cfd6b6d",
-      "build_state": "Built from committed earworm akousma-v0.11.2 (py-akousma 0.11.2) at base_commit (clean worktree); registry publication remains separate.",
+      "build_state": "Local development wheel built with uncommitted changes over base_commit. Unpublished.",
       "published": false
     },
     {
       "distribution": "akousmata",
-      "version": "0.10.3",
-      "wheel": "vendor/akousmata-0.10.3-py3-none-any.whl",
-      "sha256": "dd1cce85b691f0c13bb0ad4fafad898d40f5b618ddd6d0a8d31f705eab8878d8",
+      "version": "0.10.4",
+      "wheel": "vendor/akousmata-0.10.4-py3-none-any.whl",
+      "sha256": "3941ba0a84ef3584be5a42ba0299a40bcd2f6af4aae3ac52e1ede9ec2d9a25f8",
       "source_repository": "akousmata",
-      "base_commit": "7f10d4139c7116ac852261078e3e41021b3b736e",
-      "build_state": "Built from committed akousmata v0.10.3 at base_commit (clean worktree); registry publication remains separate.",
+      "base_commit": "523c573d25ed039eaa801616804e9aa11c1e8b15",
+      "build_state": "Local development wheel built with uncommitted changes over base_commit. Unpublished.",
       "published": false
     }
   ]

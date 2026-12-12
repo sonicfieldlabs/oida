@@ -187,7 +187,7 @@ class RoutingRequest(Strict):
     context: DecisionContext | None = None
     comparison_ids: list[str] = Field(default_factory=list, max_length=8)
     choices: list[SourceChoice] = Field(default_factory=list, max_length=20)
-    available_analysis: list[str] = Field(default_factory=list, max_length=8)
+    available_analysis: list[str] = Field(default_factory=list, max_length=9)
     retained_seconds: float | None = Field(default=None, gt=0, le=86400)
     allowed_actions: list[str] = Field(default_factory=lambda: ["stop"], max_length=8)
 

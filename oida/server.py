@@ -608,8 +608,6 @@ def create_app(
                         )
                 except Exception as exc:
                     LOGGER.warning("akousmata watcher startup failed: %s", exc)
-            if config.prewarm:
-                start_prewarm()
             reasoning_workspace.start()
             try:
                 yield
@@ -839,9 +837,9 @@ def create_app(
         }
 
     wildcard_bind = str(config.host) in {"0.0.0.0", "::", ""}
-    if wildcard_bind and not config.auth_token:
+    if str(config.host).strip("[]").lower() not in {"127.0.0.1", "::1", "localhost"} and not config.auth_token:
         raise RuntimeError(
-            "Refusing to bind oida on a wildcard host without OIDA_AUTH_TOKEN (or legacy HMM_/AEAR_AUTH_TOKEN). "
+            "Refusing to bind oida on a non-loopback or wildcard host without OIDA_AUTH_TOKEN (or legacy HMM_/AEAR_AUTH_TOKEN). "
             "Use 127.0.0.1 for tokenless local operation."
         )
     if wildcard_bind:
@@ -1609,6 +1607,8 @@ def create_app(
     listening_router, listening_exports = build_listening_router(ctx)
     ctx.audio_health = listening_exports["audio_health"]
     gateway_listen_endpoint = listening_exports["gateway_listen_endpoint"]
+    ctx.gateway_listen_endpoint = gateway_listen_endpoint
+    app.state.listen_derivative = gateway_listen_endpoint
     validate_listening_selection = listening_exports["validate_listening_selection"]
     app.include_router(listening_router)
 
@@ -1638,6 +1638,9 @@ def create_app(
             raise HTTPException(423, "source acquisition exceeds covenant window")
         if remember and checker.forbids_retention("memory"):
             raise HTTPException(423, "source remembering withheld by active covenant")
+
+    from oida.routes.analysis import build_router as analysis_router
+    app.include_router(analysis_router(specialists, operations, covenant_store, source_preflight, broadcaster, state=app.state))
 
     from oida.transposition import transposition_router
 

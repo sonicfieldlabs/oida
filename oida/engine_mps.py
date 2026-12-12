@@ -39,6 +39,8 @@ class MpsMossEngine(MossEngine):
         self, config: OidaConfig, *, lock: threading.Lock | None = None
     ) -> None:
         self.config = config
+        from akousma.residency import ResidentPool
+        self._resident_pool = ResidentPool("oida")
         self._models: dict[str, object] = {}
         self._weight_provenance: dict[str, dict] = {}
         self._loaded_revisions: dict[str, str | None] = {}
@@ -50,6 +52,9 @@ class MpsMossEngine(MossEngine):
             Path(data_dir) / "cache" / "weight-inventory.json" if data_dir else None
         )
         self._lock = lock if lock is not None else threading.Lock()
+        # The pool can call eviction while holding its own mutex. It must
+        # never need the device lock held by a waiter for a reservation.
+        self._cache_lock = threading.RLock()
         self._native_decoder = None
         if config.moss_audio_repo:
             src = config.moss_audio_repo
@@ -144,11 +149,10 @@ class MpsMossEngine(MossEngine):
 
         model_source, revision = self._resolve_model_source(model_id)
         if revision is not None:
-            # Resolve one pinned snapshot before either model or processor loading;
-            # the existing explicit Hub policy above controls network permission.
+            # Resolve only a pinned local snapshot shared by model and processor.
             from huggingface_hub import snapshot_download
             model_source = snapshot_download(repo_id=model_source, revision=revision,
-                local_files_only=self.config.hf_hub_offline)
+                local_files_only=True)
         loading = time.perf_counter()
         verification: dict = {}
         weights = weight_inventory(
@@ -166,6 +170,7 @@ class MpsMossEngine(MossEngine):
             dtype="auto",
             device_map=self._device(),
             revision=revision,
+            local_files_only=True,
             trust_remote_code=False,
             use_safetensors=True,
         )
@@ -198,13 +203,6 @@ class MpsMossEngine(MossEngine):
             return str(path), None
         if path.is_absolute() or model_id.startswith((".", "~")):
             raise EngineUnavailable(f"MOSS-Audio local model path is not available: {path}")
-        if self.config.hf_hub_offline:
-            raise EngineUnavailable("HF_HUB_OFFLINE is set; refusing Hugging Face model lookup.")
-        if not self.config.allow_hf_hub:
-            raise EngineUnavailable(
-                "Hugging Face model lookup is disabled by default. Download weights into ./weights or set OIDA_ALLOW_HF_HUB=1."
-            )
-
         source = model_id
         revision = _PINNED_HF_REVISIONS.get(source)
         if revision is None and "@" in model_id:
@@ -217,8 +215,8 @@ class MpsMossEngine(MossEngine):
             raise EngineUnavailable(
                 "Remote MOSS models require an immutable commit revision: use repository@<40-character-commit>."
             )
-        LOGGER.warning(
-            "Hugging Face hub lookup explicitly enabled; '%s' at commit %.12s may be downloaded from the network.",
+        LOGGER.info(
+            "Looking for a provisioned local snapshot of %s at %.12s.",
             source,
             revision,
         )
@@ -271,7 +269,7 @@ class MpsMossEngine(MossEngine):
     def prepare_input_binding(self, audio_path: str, model_kind: str = "instruct") -> dict:
         # Preparation never loads weights or changes residency. The same loader
         # and receipt constructor are used by generate under this model lock.
-        with self._locked_until_deadline():
+        with self._locked_until_deadline(), self._cache_lock:
             model_id = self.model_id_for_kind(model_kind)
             if model_id not in self._models or model_id not in self._processors:
                 return unknown_binding("Selected local model is not loaded")
@@ -294,21 +292,33 @@ class MpsMossEngine(MossEngine):
         from oida.operation_control import DeadlineReached, current_deadline
 
         deadline = current_deadline()
-        if deadline is None:
+        waiting = time.perf_counter()
+        remaining = None if deadline is None else deadline - time.time()
+        if remaining is None:
             self._lock.acquire()
-        elif deadline - time.time() <= 0 or not self._lock.acquire(timeout=deadline - time.time()):
+        elif remaining <= 0 or not self._lock.acquire(timeout=remaining):
             raise DeadlineReached(
                 "operation deadline reached while waiting for the audio model; nothing was generated"
             )
         try:
-            yield
+            yield round((time.perf_counter() - waiting) * 1000)
         finally:
             self._lock.release()
+
+    def _resident(self, model_id):
+        import hashlib
+        public_id = "moss-" + hashlib.sha256(model_id.encode()).hexdigest()[:16]
+
+        def evict():
+            with self._cache_lock:
+                self._clear_loaded_models(except_models=set(self._models) - {model_id})
+
+        return self._resident_pool.use(public_id, 16384, unload=evict, checkpoint=checkpoint)
 
     @admitted("oida", checkpoint=lambda *a, **k: checkpoint())
     def prewarm(self, model_kind: str = "instruct") -> None:
         model_id = self.model_id_for_kind(model_kind)
-        with self._lock:
+        with self._locked_until_deadline(), self._resident(model_id), self._cache_lock:
             self._load_pair(model_id)
 
     def runtime_status(self) -> dict[str, object]:
@@ -341,6 +351,10 @@ class MpsMossEngine(MossEngine):
         *,
         except_models: set[str] | None = None,
     ) -> None:
+        with self._cache_lock:
+            self._clear_cache(except_model, except_models)
+
+    def _clear_cache(self, except_model, except_models):
         keep = set(except_models) if except_models is not None else set()
         if except_model is not None:
             keep.add(except_model)
@@ -389,20 +403,9 @@ class MpsMossEngine(MossEngine):
 
         model_id = self._model_id(settings)
         deadline = current_deadline()
-        # Serialize model load/evict + generate. FastAPI dispatches the sync endpoint
-        # handlers across a worker thread pool, so without this lock two concurrent
-        # requests could evict a model out from under an in-flight inference (resident
-        # mode "single") or run parallel generate() calls on the one MPS device.
-        # Waiting for it is timed and, under a caller's deadline, bounded.
-        waiting = time.perf_counter()
-        if deadline is None:
-            self._lock.acquire()
-        elif deadline - time.time() <= 0 or not self._lock.acquire(timeout=deadline - time.time()):
-            raise DeadlineReached(
-                "operation deadline reached while waiting for the audio model; nothing was generated"
-            )
-        wait_ms = round((time.perf_counter() - waiting) * 1000)
-        try:
+        # Acquire the shared device before reserving memory. A caller that times
+        # out never enters the pool or runs synchronous eviction on a busy device.
+        with self._locked_until_deadline() as wait_ms, self._resident(model_id), self._cache_lock:
             cold = model_id not in self._models
             loading = time.perf_counter()
             model, processor = self._load_pair(model_id)
@@ -565,8 +568,6 @@ class MpsMossEngine(MossEngine):
                 )
             text = _safe_decode(processor, new_ids)
             wall_ms = round((time.perf_counter() - start) * 1000)
-        finally:
-            self._lock.release()
         reasoning_trace, answer = split_reasoning(text, thinking=thinking, stop=stop)
         return EngineResult(
             text=answer,
@@ -689,7 +690,7 @@ def _load_moss_processor(processor_cls: type, model_id: str, *, revision: str | 
     """Load the standard tokenizer without executing checkpoint Python code."""
     from transformers import Qwen2Tokenizer
 
-    tokenizer = Qwen2Tokenizer.from_pretrained(model_id, revision=revision)
+    tokenizer = Qwen2Tokenizer.from_pretrained(model_id, revision=revision, local_files_only=True)
     return processor_cls(tokenizer, enable_time_marker=True)
 
 
