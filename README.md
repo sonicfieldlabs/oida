@@ -456,15 +456,56 @@ export DYLD_LIBRARY_PATH=/opt/homebrew/lib
 scripts/run_oida_mps.sh
 ```
 
-`oida` never silently downloads model code or weights. If the local `weights/`
-paths are absent, `mac-mps` falls back to the stub engine unless
-`OIDA_REQUIRE_MODEL=1`; Hugging Face hub lookup is refused unless
-`OIDA_ALLOW_HF_HUB=1`, and `HF_HUB_OFFLINE=1` always wins. Built-in 4B Hub IDs
-use audited commit pins; any custom remote ID must be written as
-`repository@<40-character-commit>`. The daemon prewarms the Instruct model in
-the background (`OIDA_MOSS_PREWARM=0` disables);
-`/engine/status` reports readiness, and the dashboard's Engine fold can
-reassign models and warm on demand.
+A fresh daemon uses the stub engine. Select `mac-mps` explicitly after provisioning
+weights. The daemon and MCP handshake stay cold even with legacy prewarm flags.
+Local paths and pinned cache entries are resolved offline. Inspect `/engine/status`
+or request a warm-up explicitly from the dashboard.
+
+For multilingual transcription or translation, point `OIDA_SPEECH_CONFIG` at
+a local specialist collection with a `deployments` array. Use task `transcribe`,
+adapter `openai-whisper` and repository `openai/whisper-small` or
+`openai/whisper-medium`. Bind the official local checkpoint, Python environment,
+worker, license and verification receipt through the specialist manifest.
+Restart after provisioning and check the deployment in `/listening/options`.
+For English translation, select that deployment in
+`specialist_deployments.transcribe`, include `transcribe` in `specialist_tasks`
+and send `speech_task` set to `translate` on `/gateway/listen`. Omit
+`speech_language` for automatic detection. Empty results are undetermined.
+Other transcription adapters do not take over a translation request.
+
+### Optional specialist listening and cleanup
+
+Use `POST /bioacoustics` or select `specialist` = `bioacoustics` on `/events` for Perch windows. The hop can range from one to five seconds. Select a compatible specialist on `/qa`, `/caption`, `/think`, `/report` or `/music` for a bounded reading. A machine receipt includes the deployment and source windows. The covenant applies before any listening worker starts.
+
+For fixture testing, explicitly set `OIDA_DEEP_MOCK=1` and send this request to `POST /gateway/listen` with a permitted source. Fixtures return no species or semantic observations.
+
+```json
+{
+  "path": "field.wav",
+  "route_preset": "signal",
+  "response_mode": "full",
+  "specialist_tasks": ["bioacoustics"],
+  "specialist_deployments": {"bioacoustics": "mock-perch-v2"}
+}
+```
+
+Point `OIDA_DEEP_CONFIG` at a JSON specialist collection with a `deployments` array. Use a verified local environment and a matching deployment manifest for each task. The task and default adapter pairs are `bioacoustics` / `perch-v2`, `audio_flamingo` / `audio-flamingo-3`, `music_flamingo` / `music-flamingo-2601`, `omni_3b` / `qwen25-omni-3b` and `omni_7b` / `qwen25-omni-7b`. Restricted deployments require `OIDA_RESEARCH_PROFILE=noncommercial_research`. For an Omni image or video set `OIDA_VISUAL_ROOT` and supply a `visual` object with `kind`, an authorized local `path`, its `sha256` and explicit `consent` set to true.
+
+For `POST /process/handoff`, configure `OIDA_GERM_URL` on loopback. Provide `request_id`, `operation` (harvest, stems or enhance), `source`, `sha256`, `seconds`, `grant` set to `derive-and-retain` and the applicable consent and operation options. For a new reading, also set `OIDA_GERM_OUTPUT_ROOT` to the owner's output directory and choose a `listen_role` such as `target`. The derivative goes through listening admission again. MCP exposes `harvest_isolate_sound`, `oida_listen_deep` and `oida_listen_bioacoustics`.
+
+For optional local analysis set `AKOUSMATA_EMBEDDINGS_CONFIG` and
+`OIDA_JUDGES_CONFIG` to verified deployment collections. Restart the owner after
+changing profiles. Use `POST /embeddings/index`, `/search` or `/cluster` under
+`/embeddings` with an admitted model ID. Use `model_id=mock` for synthetic test
+data in a separate space. Audio paths must resolve to eligible library items.
+MERT and MuQ weights are limited to noncommercial research.
+
+`POST /judge/aesthetics` and `POST /judge/speech-quality` accept one authorized
+asset or an explicit bounded WAV excerpt of up to ten seconds. Speech scoring
+reports raw DNSMOS estimates. SNR and SI-SDR require a matching, explicitly
+aligned reference. The optional `speech_quality_threshold` on `/transcribe`
+checks a library recording first and returns a review recommendation on a low
+or undetermined estimate. It leaves the source unchanged.
 
 The same rule applies to local conversation and audio models. Oída can discover
 an existing Ollama or OpenAI-compatible endpoint, but it never pulls a model.

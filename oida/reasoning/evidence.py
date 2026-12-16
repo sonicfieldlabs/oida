@@ -312,21 +312,25 @@ class EvidencePacketBuilder:
                     refs,
                 )
         if not covenant_blocks_untyped_prose(event.get("covenant")) and not output_subjects:
-            for index, observation in enumerate(event.get("specialist_observations", [])[:12]):
+            from oida.reasoning.specialist_context import project
+            from oida.specialists.observations import TASKS
+
+            observations = event.get("specialist_observations") or project(event.get("specialist_evidence"))
+            for index, observation in enumerate(observations[:12]):
                 if not isinstance(observation, dict):
                     continue
-                from oida.reasoning.specialist_context import project
                 cleaned = project([dict(status="complete", task=observation.get("task"), evidence={**observation, "result": {**(observation.get("result") or {}), "status": observation.get("status")}})])
                 if not cleaned:
                     continue
                 observation = cleaned[0]
                 speech = observation.get("task") == "transcribe"
-                if speech and not include_transcript:
+                prose = speech or observation.get("task") in TASKS
+                if prose and (not include_transcript or event.get("privacy_mode") == "incognito"):
                     continue
                 self._append(EvidenceItem(ref=f"event:{ref_event_id}:specialist:{index}", kind="transcript" if speech else "feature",
                     event_id=event_id, source=observation.get("deployment_id"), category="interpreted",
-                    basis="Retained specialist hypothesis, not a new measurement", value=observation), items, refs)
-                transcript_added = transcript_added or speech
+                    basis="Specialist hypothesis with unverified acoustic content", value=observation), items, refs)
+                transcript_added = transcript_added or prose
         return transcript_added
 
     def _append_aggregate_claims(

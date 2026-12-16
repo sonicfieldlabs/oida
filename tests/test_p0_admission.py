@@ -1,4 +1,4 @@
-import threading
+from types import SimpleNamespace
 import pytest
 from akousma.resource_admission import admission_status
 from oida.engine_mps import MpsMossEngine
@@ -7,8 +7,8 @@ from oida.operation_control import Control, controlled, OperationCancelled
 
 def test_direct_prewarm_is_admitted_and_cancelled_before_load(tmp_path, monkeypatch):
     monkeypatch.setenv("LISTENINGSTACK_RESOURCE_DIR", str(tmp_path))
-    engine = object.__new__(MpsMossEngine)
-    engine._lock = threading.Lock()
+    monkeypatch.setenv("LISTENINGSTACK_MODEL_TTL_SECONDS", "0")
+    engine = MpsMossEngine(SimpleNamespace(moss_audio_repo=None))
     engine.model_id_for_kind = lambda kind: "existing-settings"
     seen = []
     engine._load_pair = lambda identifier: seen.append(

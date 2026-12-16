@@ -16,6 +16,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
+from oida.specialist_contract import MAX_SPECIALISTS, ListeningTask
 from oida.capture_registry import CaptureRegistry, Registration
 from oida.contracts import now_iso
 from oida.observation_source import (
@@ -57,13 +58,14 @@ class AcquisitionRequest(BaseModel):
     thinking_budget: int | None = Field(default=None, ge=0, le=4096)
     aperture: Aperture | None = None
     specialist_tasks: list[
-        Literal["tag_events", "track_beats", "transcribe", "speech_quality"]
-    ] = Field(default_factory=list, max_length=3)
+        ListeningTask
+    ] = Field(default_factory=list, max_length=MAX_SPECIALISTS)
     specialist_deployments: dict[
-        Literal["tag_events", "track_beats", "transcribe", "speech_quality"], str
-    ] = Field(default_factory=dict, max_length=3)
+        ListeningTask, str
+    ] = Field(default_factory=dict, max_length=MAX_SPECIALISTS)
     speech_vad: bool = True
     speech_alignment: bool = False
+    speech_task: Literal["transcribe", "translate"] = "transcribe"
     speech_language: Literal["English", "Spanish", "Portuguese"] | None = None
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
     acquisition_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,80}$")
@@ -103,13 +105,14 @@ class LeaseListenRequest(BaseModel):
     max_new_tokens: int | None = Field(default=None, ge=16, le=4096)
     thinking_budget: int | None = Field(default=None, ge=0, le=4096)
     specialist_tasks: list[
-        Literal["tag_events", "track_beats", "transcribe", "speech_quality"]
-    ] = Field(default_factory=list, max_length=3)
+        ListeningTask
+    ] = Field(default_factory=list, max_length=MAX_SPECIALISTS)
     specialist_deployments: dict[
-        Literal["tag_events", "track_beats", "transcribe", "speech_quality"], str
-    ] = Field(default_factory=dict, max_length=3)
+        ListeningTask, str
+    ] = Field(default_factory=dict, max_length=MAX_SPECIALISTS)
     speech_vad: bool = True
     speech_alignment: bool = False
+    speech_task: Literal["transcribe", "translate"] = "transcribe"
     speech_language: Literal["English", "Spanish", "Portuguese"] | None = None
     remember: bool = False
     route_preset: str = "basic"
@@ -514,6 +517,7 @@ def source_router(
                             specialist_deployments=req.specialist_deployments,
                             speech_vad=req.speech_vad,
                             speech_alignment=req.speech_alignment,
+                            speech_task=req.speech_task,
                             speech_language=req.speech_language,
                             source_admission=dict(
                                 adapter="radio-window"
@@ -869,6 +873,7 @@ def source_router(
                         specialist_deployments=req.specialist_deployments,
                         speech_vad=req.speech_vad,
                         speech_alignment=req.speech_alignment,
+                        speech_task=req.speech_task,
                         speech_language=req.speech_language,
                         source_admission=dict(
                             adapter="radio-window",

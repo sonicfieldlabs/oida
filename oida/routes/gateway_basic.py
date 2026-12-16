@@ -21,6 +21,7 @@ from oida.routes.helpers import (
     save_upload,
 )
 from oida.routes.models import (
+    specialist_listen,
     CaptionRequest,
     GatewayRouteRequest,
     MossAnalysisRequest,
@@ -169,13 +170,30 @@ def build_router(ctx) -> tuple[APIRouter, APIRouter]:
     def transcribe_endpoint(req: TranscribeRequest) -> dict[str, object]:
         try:
             path = _require_existing_path(req.path)
+            gate = None
+            if req.speech_quality_threshold is not None:
+                from oida.routes.analysis import SpeechQuality
+                gate = app.state.speech_quality_gate(SpeechQuality(
+                    audio_path=str(path), threshold=req.speech_quality_threshold,
+                    consent_granted=req.consent_granted))
+                if gate.get("outcome") in {"refused", "withheld"}:
+                    return gate
+                if gate.get("recommendation") != "direct":
+                    return {"outcome": "review", "speech_quality": gate}
             result, engine_result = transcribe(engine, str(path), req.timestamps)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"transcript": dump_model(result), "engine": dump_model(engine_result)}
+        return {"transcript": dump_model(result), "engine": dump_model(engine_result),
+                **({"speech_quality": gate} if gate is not None else {})}
+
+    @router.post("/bioacoustics")
+    def bioacoustics_endpoint(req: PathRequest) -> dict[str, object]:
+        return specialist_listen(ctx,req,"bioacoustics")
 
     @router.post("/events")
     def events_endpoint(req: PathRequest) -> dict[str, object]:
+        if req.specialist:
+            return specialist_listen(ctx, req, req.specialist, None)
         try:
             path = _require_existing_path(req.path)
             result, engine_result = events(engine, str(path))
@@ -185,6 +203,8 @@ def build_router(ctx) -> tuple[APIRouter, APIRouter]:
 
     @router.post("/caption")
     def caption_endpoint(req: CaptionRequest) -> dict[str, object]:
+        if req.specialist:
+            return specialist_listen(ctx, req, req.specialist, "Caption the audible scene.")
         try:
             path = _require_existing_path(req.path)
             result, engine_result = caption(engine, str(path), req.detail)
@@ -203,6 +223,8 @@ def build_router(ctx) -> tuple[APIRouter, APIRouter]:
 
     @router.post("/music")
     def music_endpoint(req: PathRequest) -> dict[str, object]:
+        if req.specialist:
+            return specialist_listen(ctx, req, req.specialist, "Describe harmonic, rhythmic and mix evidence.")
         try:
             path = _require_existing_path(req.path)
             result, engine_result = music(engine, str(path))

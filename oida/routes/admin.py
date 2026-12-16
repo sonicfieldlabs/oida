@@ -50,7 +50,9 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
 
     @router.get("/health")
     def health() -> dict[str, object]:
+        from akousma.resource_admission import admission_status
         return {
+            "admission": admission_status(),
             "ok": True,
             "name": "oida",
             "pid": os.getpid(),

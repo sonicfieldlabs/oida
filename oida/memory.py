@@ -9,7 +9,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from oida.config import data_dir
 from oida.contracts import new_id, now_iso
@@ -71,6 +71,7 @@ def earworm_context_for_event(event: dict[str, Any]) -> dict[str, Any]:
 @dataclass(frozen=True)
 class AkousmataStore:
     root: Path = field(default_factory=lambda: data_dir() / "akousmata")
+    current_policy: Callable | None = field(default=None, repr=False, compare=False)
     _trace_cache: dict[str, tuple[int, int, dict[str, Any]]] = field(default_factory=dict, init=False, repr=False, compare=False)
     # file name -> (mtime_ns, size, similarity vector, preview); see _similarity_index.
     _similarity: dict[str, tuple[int, int, dict[str, float], dict[str, Any]]] = field(default_factory=dict, init=False, repr=False, compare=False)
@@ -79,7 +80,7 @@ class AkousmataStore:
     def traces_dir(self) -> Path:
         return self.root / "traces"
 
-    def remember(self, event: dict[str, Any], *, user_notes: str | None = None, tags: list[str] | None = None) -> dict[str, Any]:
+    def remember(self, event: dict[str, Any], *, original_answers=None, user_notes: str | None = None, tags: list[str] | None = None) -> dict[str, Any]:
         self.traces_dir.mkdir(parents=True, exist_ok=True)
         similar = self.similar_to_event(event, limit=5)
         event_id = str(event.get("id") or new_id("evt"))
@@ -142,7 +143,21 @@ class AkousmataStore:
         trace_path = self._path(trace_id)
         # Compact: a trace holds the whole event and its measured features, and an indented copy
         # was about four times the size (17.6 MB a window in a long radio session).
-        write_json_atomic(trace_path, trace, indent=None)
+        stored = trace
+        if original_answers and event.get("privacy_mode") != "incognito":
+            from oida.specialists.observations import withhold, TASKS
+
+            if not withhold(event, self.current_policy):
+                frames = {
+                    lane["evidence"]["frame_id"] for lane in event.get("specialist_evidence", [])
+                    if lane["task"] in TASKS and lane["status"] == "complete"
+                }
+                # One atomic, mode-0600 file. Forgetting this trace removes its
+                # originals too. The private sibling never enters the trace cache.
+                stored = {**trace, "_private_answers": {
+                    k: v for k, v in original_answers.items() if k in frames
+                }}
+        write_json_atomic(trace_path, stored, indent=None)
         self._cache_trace(trace_path, trace)
         return trace
 
@@ -174,7 +189,7 @@ class AkousmataStore:
                 continue
             if not _within_time(trace.get("createdAt"), since=since, until=until):
                 continue
-            traces.append(trace)
+            traces.append(self._disclose(trace))
         # filenames are trace_<uuid4>.json, so glob order is arbitrary; recency
         # has to come from the record itself or ?limit returns random traces
         traces.sort(key=lambda trace: str(trace.get("createdAt") or ""), reverse=True)
@@ -187,6 +202,13 @@ class AkousmataStore:
         trace = self._load_trace(path)
         if trace is None:
             raise ValueError(f"invalid Akousmata trace JSON: {trace_id}")
+        return self._disclose(trace)
+
+    def _disclose(self, trace):
+        from oida.specialists.observations import disclose
+
+        if isinstance(trace.get("event"), dict):
+            return {**trace, "event": disclose(trace["event"], self.current_policy)}
         return trace
 
     def forget(self, trace_id: str) -> dict[str, Any]:
@@ -258,6 +280,7 @@ class AkousmataStore:
                     continue
                 if not isinstance(trace, dict):
                     continue
+                trace.pop("_private_answers", None)
                 trace_vector = trace.get("similarityVector")
                 if not isinstance(trace_vector, dict):
                     trace_vector = _feature_vector_from_features(trace.get("features") if isinstance(trace.get("features"), dict) else {})
@@ -320,6 +343,7 @@ class AkousmataStore:
         if not isinstance(trace, dict):
             self._trace_cache.pop(key, None)
             return None
+        trace.pop("_private_answers", None)
         self._trace_cache[key] = (stat.st_mtime_ns, stat.st_size, copy.deepcopy(trace))
         return trace
 

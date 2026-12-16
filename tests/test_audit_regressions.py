@@ -249,6 +249,7 @@ def test_embedded_model_loader_requires_safetensors(tmp_path: Path, monkeypatch)
             "dtype": "auto",
             "device_map": "cpu",
             "revision": None,
+            "local_files_only": True,
             "trust_remote_code": False,
             "use_safetensors": True,
         }

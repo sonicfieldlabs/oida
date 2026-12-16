@@ -52,13 +52,20 @@ def compact_listening_result(event, *, remembered=None, remember_requested=False
             "apparatus",
             "acoustics",
             "pass_provenance",
-            "specialist_evidence",
             "listening_task_status",
             "capture",
             "covenant",
         )
         if key in event
     }
+    if "specialist_evidence" in event:
+        # Keep the lane-level results. Duplicated frames, deployment manifests
+        # and resource probes belong to the full, policy-rechecked projection.
+        summary["specialist_evidence"] = [
+            bounded_field({key: value for key, value in lane.items()
+                           if key not in {"frame", "deployment_manifest", "measurement"}})
+            for lane in event["specialist_evidence"] if isinstance(lane, dict)
+        ]
     summary["routes"] = [
         {
             key: bounded_field(route[key])

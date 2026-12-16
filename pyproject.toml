@@ -24,8 +24,8 @@ classifiers = [
 dependencies = [
   "anyio>=4.14.2,<5",
   "akouo-contract>=0.13.2",
-  "akousma>=0.11.2",
-  "akousmata>=0.10.3",
+  "akousma>=0.11.4",
+  "akousmata>=0.10.7",
   "fastapi>=0.139",
   "httpx2>=2.12,<3",
   "jsonschema>=4.22",
@@ -43,11 +43,20 @@ Homepage = "https://github.com/sonicfieldlabs/oida"
 Repository = "https://github.com/sonicfieldlabs/oida"
 Issues = "https://github.com/sonicfieldlabs/oida/issues"
 
+[tool.uv]
+# Source and packaged assets must invalidate non-editable local builds.
+cache-keys = [
+  { file = "pyproject.toml" }, { file = "README.md" },
+  { file = "oida/**/*.py" }, { file = "oida/static/**/*" },
+  { file = "oida/schemas/**/*" }, { file = "integrations/**/*" },
+  { file = "harness/**/*.py" }, { file = "bench_adapter/**/*.py" },
+]
+
 [tool.uv.sources]
 # Reviewed wheels include packaged resources and cannot be masked by siblings.
-akousma = { path = "vendor/akousma-0.11.2-py3-none-any.whl" }
+akousma = { path = "vendor/akousma-0.11.4-py3-none-any.whl" }
 akouo-contract = { path = "vendor/akouo_contract-0.13.2-py3-none-any.whl" }
-akousmata = { path = "vendor/akousmata-0.10.3-py3-none-any.whl" }
+akousmata = { path = "vendor/akousmata-0.10.7-py3-none-any.whl" }
 
 [project.optional-dependencies]
 moss = [

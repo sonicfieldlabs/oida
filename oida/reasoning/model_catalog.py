@@ -432,7 +432,7 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         recommended_ram_gb=8,
         audio_transport="openai_audio_url",
         platforms=("custom-python-runtime",),
-        notes="Small experimental audio-language model with limited training concepts. It is not a general text reasoner and needs an Oída-compatible local bridge.",
+        notes="Experimental paired-audio model. A local bridge must accept two authorized clips and a prompt, return text with source references and pass separate validation.",
         aliases=("mellow",),
     ),
     ModelSpec(
@@ -678,3 +678,103 @@ def all_provider_ids() -> set[str]:
 
 def model_sources(specs: Iterable[ModelSpec] = MODEL_SPECS) -> list[str]:
     return list(dict.fromkeys(spec.source_url for spec in specs))
+
+
+def describe_audio(row, spec, snapshot, *, profile, local_target=None, refusal=None):
+    """Attach deployment facts without serializing local paths or credential references."""
+    from hashlib import sha256
+
+    from akousma.capabilities import capability, reservation
+
+    provider = spec.provider_id if spec else "oida_moss"
+    embedded = provider == "oida_moss"
+    external = bool(spec and spec.locality == ProviderLocality.EXTERNAL)
+    managed = embedded and profile == "mac-mps"
+    key = "moss-" + sha256(str(local_target).encode()).hexdigest()[:16]
+    resources = reservation(
+        snapshot,
+        "oida",
+        key,
+        16384 if managed else None,
+        heavy=managed,
+        resident=row["loaded"],
+    )
+    resources.update(
+        backend=profile if embedded else spec.runtime,
+        installed_weights_gib=row.get("size_gb"),
+        platforms=list(spec.platforms) if spec else [],
+        dependencies=list(spec.dependencies) if spec else [],
+        weight_gb=spec.weight_gb if spec else None,
+        weight_kind="catalog_estimate",
+        min_ram_gb=spec.min_ram_gb if spec else None,
+        recommended_ram_gb=spec.recommended_ram_gb if spec else None,
+        estimated_ram_gb=None,
+        measured_peak_mib=None,
+        peak_method=None,
+    )
+    model = spec.id if spec else row["id"]
+    selector = row.get("audio_model", {})
+    if (
+        embedded
+        and not row.get("configured")
+        and not row["loaded"]
+        and row.get("installed")
+    ):
+        refusal = (
+            "unverified",
+            "Discovered checkpoint. Select and verify its runtime first.",
+        )
+    if not row["available"] and refusal is None:
+        refusal = (
+            "unverified",
+            row.get("unavailable_reason") or "No eligible local runtime.",
+        )
+    tested = bool(row.get("inference_tested"))
+    description = capability(
+        identity=dict(
+            task="listen",
+            provider=provider,
+            family="moss-audio" if embedded else model,
+            variant=model.rsplit("/", 1)[-1],
+            model=model,
+            deployment=selector.get("deployment_id", row["id"]),
+            revision=spec.revision if spec else None,
+        ),
+        installed=row.get("installed"),
+        configured=row.get("configured", False),
+        admitted=None,
+        loaded=row["loaded"],
+        refusal=refusal,
+        resources=resources,
+        usage=dict(
+            execution="external" if external else "local",
+            license=spec.license if spec else None,
+            research_required=None,
+            confirmation_required=external,
+            restrictions=spec.notes if spec else None,
+        ),
+        controls=dict(
+            operations=list(spec.roles) if spec else row["capabilities"],
+            adjustable=["max_new_tokens", "thinking_budget"],
+            fixed={},
+            max_input_seconds=None,
+            sample_rate_hz=spec.sample_rate_hz if spec else None,
+            seed_mode="unspecified",
+            cancellation="cooperative",
+        ),
+        evidence=dict(
+            qualification="inference_tested" if tested else row["qualification_level"],
+            verified=tested,
+            exercised=["probe"] if tested else [],
+            source=spec.source_url if spec else None,
+            limitations=["A previous probe does not establish present reachability."]
+            if tested
+            else ["Runtime detection does not establish inference quality."],
+        ),
+    )
+    state = description["state"]
+    row.update(
+        capability=description,
+        available=state["available"],
+        unavailable_reason=state["reason"],
+    )

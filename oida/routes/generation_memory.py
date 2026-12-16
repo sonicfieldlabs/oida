@@ -17,6 +17,7 @@ from oida.routes.helpers import (
     _require_existing_path,
 )
 from oida.routes.models import (
+    specialist_listen,
     GenerationPromptRequest,
     GenerationRelistenRequest,
     HumanListeningRememberRequest,
@@ -203,6 +204,8 @@ def build_router(ctx) -> APIRouter:
 
     @router.post("/qa")
     def qa_endpoint(req: QaRequest) -> dict[str, object]:
+        if req.specialist:
+            return specialist_listen(ctx, req, req.specialist, req.question)
         forbidden = forbidden_topics_for_text(req.question)
         if forbidden:
             return {
@@ -233,6 +236,8 @@ def build_router(ctx) -> APIRouter:
 
     @router.post("/think")
     def think_endpoint(req: ThinkRequest) -> dict[str, object]:
+        if req.specialist:
+            return specialist_listen(ctx, req, req.specialist, req.instruction)
         forbidden = forbidden_topics_for_text(req.instruction)
         if forbidden:
             return {
@@ -259,6 +264,8 @@ def build_router(ctx) -> APIRouter:
 
     @router.post("/report")
     def report_endpoint(req: ReportRequest) -> dict[str, object]:
+        if req.specialist:
+            return specialist_listen(ctx, req, req.specialist, "Report observations, time references and uncertainty.")
         try:
             with engine.request_policy(
                 privacy_mode="ephemeral",

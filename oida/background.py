@@ -96,8 +96,10 @@ class BackgroundRuntime:
         config_path: str | Path | None = None,
         history_path: str | Path | None = None,
         archive_dir: str | Path | None = None,
+        current_policy=None,
     ) -> None:
         self._lock = threading.RLock()
+        self.current_policy = current_policy
         self.config_path = Path(config_path) if config_path else data_dir() / "settings" / "background.json"
         self.history_path = Path(history_path) if history_path else self._default_history_path(config_path)
         self.archive_dir = Path(archive_dir) if archive_dir else self._default_history_archive_dir(config_path)
@@ -114,9 +116,19 @@ class BackgroundRuntime:
             archived_sessions=history.get("archived_sessions", []),
         )
 
+    def _disclose(self, event):
+        from oida.specialists.observations import disclose
+
+        return disclose(event, self.current_policy, private=self.config.incognito)
+
     @_synchronized
     def status(self) -> dict[str, Any]:
         state = asdict(self.state)
+        state["latest_event"] = self._disclose(state["latest_event"])
+        for key in ("recent_events", "pinned_events"):
+            state[key] = [self._disclose(x) for x in state[key]]
+        for session in state["archived_sessions"]:
+            session["events"] = [self._disclose(x) for x in session.get("events", [])]
         live_request = self._live_capture_request()
         state["capture_request"] = (
             {key: value for key, value in live_request.items() if key != "requested_monotonic"} if live_request else None
@@ -341,7 +353,7 @@ class BackgroundRuntime:
     @_synchronized
     def activate_session(self, session_id: str) -> dict[str, Any]:
         normalized = str(session_id or "").strip()
-        session = next((item for item in self.sessions()["sessions"] if item.get("id") == normalized), None)
+        session = next((item for item in self._stored_sessions()["sessions"] if item.get("id") == normalized), None)
         if session is None:
             raise KeyError(session_id)
         active = {key: session.get(key) for key in ("id", "name", "created_at", "updated_at")}
@@ -434,7 +446,7 @@ class BackgroundRuntime:
             raise KeyError(event_id)
         self.state.updated_at = updated_at
         self._write_recent_history()
-        return renamed_event
+        return self._disclose(renamed_event)
 
     @_synchronized
     def delete_event(self, session_id: str, event_id: str) -> dict[str, Any]:
@@ -492,7 +504,7 @@ class BackgroundRuntime:
             self.state.latest_event = remaining[0] if remaining else None
         self.state.updated_at = updated_at
         self._write_recent_history()
-        return deleted
+        return self._disclose(deleted)
 
     @_synchronized
     def delete_session(self, session_id: str) -> dict[str, Any]:
@@ -542,7 +554,7 @@ class BackgroundRuntime:
         normalized = str(session_id or "").strip()
         archived = next((item for item in self.state.archived_sessions if item.get("id") == normalized), None)
         if archived is not None:
-            return [dict(event) for event in archived.get("events") or [] if isinstance(event, dict)]
+            return [self._disclose(dict(event)) for event in archived.get("events") or [] if isinstance(event, dict)]
         events: list[dict[str, Any]] = []
         seen: set[str] = set()
         for event in [*self.state.recent_events, *self.state.pinned_events]:
@@ -556,11 +568,17 @@ class BackgroundRuntime:
                 continue
             if event_id:
                 seen.add(event_id)
-            events.append(event)
+            events.append(self._disclose(event))
         return events
 
     @_synchronized
     def sessions(self) -> dict[str, Any]:
+        result = self._stored_sessions()
+        for session in result["sessions"] + result["archived_sessions"]:
+            session["events"] = [self._disclose(event) for event in session["events"]]
+        return result
+
+    def _stored_sessions(self) -> dict[str, Any]:
         grouped: dict[str, dict[str, Any]] = {}
         seen_events: set[str] = set()
         for event in [*self.state.recent_events, *self.state.pinned_events]:
@@ -620,7 +638,7 @@ class BackgroundRuntime:
     @_synchronized
     def archive_session(self, session_id: str) -> dict[str, Any]:
         normalized = str(session_id or "").strip()
-        session = next((item for item in self.sessions()["sessions"] if item.get("id") == normalized), None)
+        session = next((item for item in self._stored_sessions()["sessions"] if item.get("id") == normalized), None)
         if session is None:
             raise KeyError(session_id)
 
@@ -652,7 +670,7 @@ class BackgroundRuntime:
             self.state.latest_event = remaining[0] if remaining else None
         self.state.updated_at = archived_at
         self._write_recent_history()
-        return dict(archived)
+        return {**archived, "events": [self._disclose(x) for x in archived["events"]]}
 
     @_synchronized
     def restore_session(self, session_id: str) -> dict[str, Any]:
@@ -769,9 +787,9 @@ class BackgroundRuntime:
                 "rerunnable": rerunnable,
                 "limit": limit,
             },
-            "latest_event": self.state.latest_event,
-            "pinned_events": pinned_events,
-            "recent_events": events,
+            "latest_event": self._disclose(self.state.latest_event),
+            "pinned_events": [self._disclose(x) for x in pinned_events],
+            "recent_events": [self._disclose(x) for x in events],
             "counts": {
                 "pinned": len(pinned_events),
                 "recent": len(events),
@@ -891,6 +909,35 @@ class BackgroundRuntime:
             ][: self._pinned_limit()]
         self._write_recent_history()
 
+    @_synchronized
+    def record_memory_links(self, event_id: str, *, trace_id: str,
+                            akousma_id: str | None, human_akousma_id: str | None) -> None:
+        """Complete an existing history entry without republishing the listening payload."""
+        if not event_id or not trace_id or self.config.incognito or not self._recent_history_enabled():
+            return
+        policy = self.current_policy() if self.current_policy else None
+        if policy and policy.forbids_retention("memory"):
+            return
+        links = {"saved_trace_id": trace_id}
+        if akousma_id:
+            links["akousma_id"] = akousma_id
+        if human_akousma_id:
+            links["human_akousma_id"] = human_akousma_id
+        candidates = [self.state.latest_event, *self.state.recent_events, *self.state.pinned_events]
+        for session in self.state.archived_sessions:
+            candidates.extend(session.get("events") or [])
+        changed = False
+        for item in candidates:
+            if not item or item.get("id") != event_id or item.get("privacy_mode") == "incognito":
+                continue
+            memory = item.get("memory") or {}
+            if any(memory.get(key) not in (None, value) for key, value in links.items()):
+                continue
+            item["memory"] = {**memory, **links}
+            changed = True
+        if changed:
+            self._write_recent_history()
+
     def _find_history_event(self, event_id: str) -> dict[str, Any] | None:
         for event in [*self.state.pinned_events, *self.state.recent_events]:
             if event.get("id") == event_id:
@@ -906,7 +953,7 @@ class BackgroundRuntime:
         for event_id in selected_ids:
             event = self._find_history_event(event_id)
             if event:
-                selected_events.append(event)
+                selected_events.append(self._disclose(event))
             else:
                 missing_ids.append(event_id)
         pinned_id_set = {str(event.get("id")) for event in self.state.pinned_events if event.get("id") in selected_ids}
@@ -920,7 +967,7 @@ class BackgroundRuntime:
             "history_path": str(self.history_path),
             "raw_audio_policy": "Derived event history only; raw audio is not copied into this file.",
             "filters": {"event_ids": selected_ids},
-            "latest_event": selected_events[0] if selected_events else self.state.latest_event,
+            "latest_event": selected_events[0] if selected_events else self._disclose(self.state.latest_event),
             "pinned_events": pinned_events,
             "recent_events": recent_events,
             "selected_events": selected_events,

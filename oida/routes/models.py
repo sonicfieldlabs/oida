@@ -16,6 +16,7 @@ except ModuleNotFoundError:  # pragma: no cover - exercised only without deps
     def model_validator(**_):  # type: ignore[no-redef]
         return lambda function: function
 
+from oida.specialist_contract import MAX_SPECIALISTS, ListeningTask
 from oida.listening_identity import MAX_LISTENING_IDENTITY_CHARS
 from oida.reasoning.audio_selection import AudioModel
 from oida.source_admission import SourceAdmission
@@ -26,12 +27,37 @@ class OidaRequest(BaseModel):  # type: ignore[misc,valid-type]
     model_config = ConfigDict(allow_inf_nan=False, strict=True)
 
 
+class VisualReference(OidaRequest):
+    kind: Literal["image","video"]
+    path: str
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    consent: Literal[True]
+
+
 class PathRequest(OidaRequest):
     path: str
+    specialist: Literal["bioacoustics","audio_flamingo","music_flamingo","omni_3b","omni_7b"] | None = None
+    deployment: str | None = None
+    hop_seconds: float = Field(default=5, ge=1, le=5)
+    vectors: bool = False
+    spatial: bool = False
+    visual: VisualReference | None = None
+
+
+def specialist_listen(ctx, req, task, question=None):
+    return ctx.gateway_listen_endpoint(GatewayListenRequest(
+        path=req.path, route_preset="signal", response_mode="full",
+        focus_question=question, specialist_tasks=[task],
+        specialist_deployments={task:req.deployment} if req.deployment else {},
+        hop_seconds=req.hop_seconds, vectors=req.vectors, spatial=req.spatial,
+        visual=req.visual,
+    ))
 
 
 class TranscribeRequest(PathRequest):
     timestamps: str = "sentence"
+    speech_quality_threshold: float | None = Field(default=None, ge=0, le=5)
+    consent_granted: bool = False
 
 
 class CaptionRequest(PathRequest):
@@ -102,16 +128,17 @@ class ReportRequest(PathRequest):
 class ListenEventRequest(PathRequest):
     aperture: Aperture | None = None
     specialist_tasks: list[
-        Literal["tag_events", "track_beats", "transcribe", "speech_quality"]
-    ] = Field(default_factory=list, max_length=3)
+        ListeningTask
+    ] = Field(default_factory=list, max_length=MAX_SPECIALISTS)
     # T5: explicit specialist deployment per task; task-only selections keep
     # the owner's configured default. An unknown deployment is reported
     # unavailable in its lane; nothing is substituted.
     specialist_deployments: dict[
-        Literal["tag_events", "track_beats", "transcribe", "speech_quality"], str
-    ] = Field(default_factory=dict, max_length=3)
+        ListeningTask, str
+    ] = Field(default_factory=dict, max_length=MAX_SPECIALISTS)
     speech_vad: bool = True
     speech_alignment: bool = False
+    speech_task: Literal["transcribe", "translate"] = "transcribe"
     speech_language: Literal["English", "Spanish", "Portuguese"] | None = None
     live_session_id: str | None = Field(default=None, max_length=120)
     live_start_seconds: float | None = Field(default=None, ge=0, le=86400000)

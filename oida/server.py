@@ -191,13 +191,13 @@ def create_app(
     )
     local_engine = build_engine(config)
     live = LiveManager()
-    memory = AkousmataStore()
     covenant_store = CovenantStore(config.data_dir)
+    memory = AkousmataStore(current_policy=covenant_store.engine)
     from oida.audio_decisions import AudioDecisionSettings
 
     audio_settings = AudioDecisionSettings(config.data_dir / "audio-decisions.json")
     listening_identity_store = ListeningIdentityStore(config.data_dir)
-    background = BackgroundRuntime()
+    background = BackgroundRuntime(current_policy=covenant_store.engine)
     from oida.local_passages import LocalPassages, install_denial_handler, local_passage_router
     local_passages = LocalPassages.from_environment()
     conversations = ConversationStore(config.data_dir / "sessions" / "conversations",
@@ -608,8 +608,6 @@ def create_app(
                         )
                 except Exception as exc:
                     LOGGER.warning("akousmata watcher startup failed: %s", exc)
-            if config.prewarm:
-                start_prewarm()
             reasoning_workspace.start()
             try:
                 yield
@@ -839,9 +837,9 @@ def create_app(
         }
 
     wildcard_bind = str(config.host) in {"0.0.0.0", "::", ""}
-    if wildcard_bind and not config.auth_token:
+    if str(config.host).strip("[]").lower() not in {"127.0.0.1", "::1", "localhost"} and not config.auth_token:
         raise RuntimeError(
-            "Refusing to bind oida on a wildcard host without OIDA_AUTH_TOKEN (or legacy HMM_/AEAR_AUTH_TOKEN). "
+            "Refusing to bind oida on a non-loopback or wildcard host without OIDA_AUTH_TOKEN (or legacy HMM_/AEAR_AUTH_TOKEN). "
             "Use 127.0.0.1 for tokenless local operation."
         )
     if wildcard_bind:
@@ -1030,6 +1028,7 @@ def create_app(
         *,
         tags: list[str] | None = None,
         native_analysis=None,
+        original_answers=None,
         user_notes: str | None = None,
         human_listener_id: str | None = None,
         human_display_name: str | None = None,
@@ -1040,11 +1039,17 @@ def create_app(
         Akousmata store. The UI calls both simply "Memory"; callers still get
         the legacy trace id while newer surfaces can navigate the shared record.
         """
+        if event.get("specialist_evidence"):
+            from oida.specialists.observations import disclose
+            checker = covenant_store.engine()
+            if checker and checker.forbids_retention("memory"):
+                raise HTTPException(423, "Specialist memory withheld by current covenant")
+            event["specialist_evidence"] = disclose(event, covenant_store.engine)["specialist_evidence"]
         memory_block = (
             event.get("memory") if isinstance(event.get("memory"), dict) else {}
         )
         event["memory"] = memory_block
-        trace = memory.remember(event, user_notes=user_notes, tags=tags)
+        trace = memory.remember(event, user_notes=user_notes, tags=tags, original_answers=original_answers)
         memory_block["saved_trace_id"] = trace["id"]
         akousma_id: str | None = None
         human_akousma_id: str | None = None
@@ -1609,6 +1614,8 @@ def create_app(
     listening_router, listening_exports = build_listening_router(ctx)
     ctx.audio_health = listening_exports["audio_health"]
     gateway_listen_endpoint = listening_exports["gateway_listen_endpoint"]
+    ctx.gateway_listen_endpoint = gateway_listen_endpoint
+    app.state.listen_derivative = gateway_listen_endpoint
     validate_listening_selection = listening_exports["validate_listening_selection"]
     app.include_router(listening_router)
 
@@ -1638,6 +1645,9 @@ def create_app(
             raise HTTPException(423, "source acquisition exceeds covenant window")
         if remember and checker.forbids_retention("memory"):
             raise HTTPException(423, "source remembering withheld by active covenant")
+
+    from oida.routes.analysis import build_router as analysis_router
+    app.include_router(analysis_router(specialists, operations, covenant_store, source_preflight, broadcaster, state=app.state))
 
     from oida.transposition import transposition_router
 
