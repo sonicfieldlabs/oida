@@ -74,6 +74,27 @@ def processing_binding(identity, directory):
     }
 
 
+def processing_artifact(directory: Path, request_id: str, role: str) -> Path:
+    """Select existing owner entries by name without following artifact symlinks."""
+    parent = directory / "processing"
+    try:
+        if not parent.is_symlink():
+            for group in parent.iterdir():
+                if group.name != request_id or group.is_symlink() or not group.is_dir():
+                    continue
+                for artifact in group.iterdir():
+                    if (
+                        artifact.name == f"{role}.wav"
+                        and not artifact.is_symlink()
+                        and artifact.is_file()
+                        and artifact.resolve().is_relative_to(directory)
+                    ):
+                        return artifact
+    except OSError:
+        pass
+    raise HTTPException(403, "Invalid processing artifact")
+
+
 def process(req, guard, covenant_store, gateway):
     try:
         guard(
@@ -128,7 +149,7 @@ def process(req, guard, covenant_store, gateway):
                         "operation",
                         "route_preset",
                         "consent_granted",
-                    }
+                    },
                 ),
             )
             if result.status_code != 200:
@@ -158,11 +179,7 @@ def process(req, guard, covenant_store, gateway):
     output = next((o for o in group["outputs"] if o["role"] == req.listen_role), None)
     if not output:
         raise HTTPException(422, "Output role unavailable")
-    target = (
-        directory / "processing" / req.request_id / (req.listen_role + ".wav")
-    ).resolve()
-    if not target.is_relative_to(directory):
-        raise HTTPException(403, "Invalid processing artifact")
+    target = processing_artifact(directory, req.request_id, req.listen_role)
     listening = gateway(
         GatewayListenRequest(
             path=str(target),

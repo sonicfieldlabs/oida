@@ -36,3 +36,30 @@ def test_processing_must_match_both_workspace_and_output_root(tmp_path, monkeypa
             processing_binding({**identity, key: "other"}, tmp_path)
     with pytest.raises(HTTPException):
         processing_binding(identity, tmp_path / "different")
+
+
+def test_processing_artifact_requires_a_real_owner_file(tmp_path):
+    from oida.routes.processing import processing_artifact
+
+    root = tmp_path / "processing"
+    group = root / "job"
+    group.mkdir(parents=True)
+    artifact = group / "voice.wav"
+    artifact.touch()
+    assert processing_artifact(tmp_path, "job", "voice") == artifact
+    (group / "alias.wav").symlink_to(artifact)
+    (root / "other").symlink_to(group)
+    for job, role in (
+        ("job", "alias"),
+        ("other", "voice"),
+        ("../job", "voice"),
+        ("job", "../job/voice"),
+        ("job", "missing"),
+    ):
+        with pytest.raises(HTTPException) as exc:
+            processing_artifact(tmp_path, job, role)
+        assert exc.value.status_code == 403
+    root.rename(tmp_path / "moved")
+    root.symlink_to(tmp_path / "moved")
+    with pytest.raises(HTTPException):
+        processing_artifact(tmp_path, "job", "voice")

@@ -244,8 +244,8 @@ provides-extras = ["dev"]
 
 [[package]]
 name = "akousmata"
-version = "0.10.6"
-source = { path = "vendor/akousmata-0.10.6-py3-none-any.whl" }
+version = "0.10.7"
+source = { path = "vendor/akousmata-0.10.7-py3-none-any.whl" }
 dependencies = [
     { name = "akouo-contract" },
     { name = "akousma" },
@@ -256,7 +256,7 @@ dependencies = [
     { name = "uvicorn" },
 ]
 wheels = [
-    { filename = "akousmata-0.10.6-py3-none-any.whl", hash = "sha256:346e9b6414c8cf4a66e46e6d48e7721b712c12ca8e3f954cbad50aeff743dab5" },
+    { filename = "akousmata-0.10.7-py3-none-any.whl", hash = "sha256:2dcaf13b6e1e4b739a5e937a01e66a687f0cbce5f1910807cce67f5790dc7fdb" },
 ]
 
 [package.metadata]
@@ -2576,7 +2576,7 @@ requires-dist = [
     { name = "accelerate", marker = "extra == 'moss'", specifier = ">=1.15.0" },
     { name = "akouo-contract", path = "vendor/akouo_contract-0.13.2-py3-none-any.whl" },
     { name = "akousma", path = "vendor/akousma-0.11.4-py3-none-any.whl" },
-    { name = "akousmata", path = "vendor/akousmata-0.10.6-py3-none-any.whl" },
+    { name = "akousmata", path = "vendor/akousmata-0.10.7-py3-none-any.whl" },
     { name = "anyio", specifier = ">=4.14.2,<5" },
     { name = "audioop-lts", marker = "python_full_version >= '3.13' and extra == 'songid'", specifier = ">=0.2.2" },
     { name = "fastapi", specifier = ">=0.139" },

@@ -25,7 +25,7 @@ dependencies = [
   "anyio>=4.14.2,<5",
   "akouo-contract>=0.13.2",
   "akousma>=0.11.4",
-  "akousmata>=0.10.6",
+  "akousmata>=0.10.7",
   "fastapi>=0.139",
   "httpx2>=2.12,<3",
   "jsonschema>=4.22",
@@ -56,7 +56,7 @@ cache-keys = [
 # Reviewed wheels include packaged resources and cannot be masked by siblings.
 akousma = { path = "vendor/akousma-0.11.4-py3-none-any.whl" }
 akouo-contract = { path = "vendor/akouo_contract-0.13.2-py3-none-any.whl" }
-akousmata = { path = "vendor/akousmata-0.10.6-py3-none-any.whl" }
+akousmata = { path = "vendor/akousmata-0.10.7-py3-none-any.whl" }
 
 [project.optional-dependencies]
 moss = [
