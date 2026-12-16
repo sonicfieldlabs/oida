@@ -6,6 +6,11 @@ import os
 from pathlib import Path
 import sys
 
+THINK = "audio-flamingo-3-think"
+CONTRACT = "oida/deep-validation/v3"
+PERCH_EXPORT = "cgeorgiaw/Perch"
+PERCH_REVISION = "c3c3c816976a6c1bb75140b8fbaef7397a6f708f"
+
 PROFILES = {
     "bioacoustics": ("perch-v2", "Perch 2.0", "google-research/perch-hoplite", 60),
     "audio_flamingo": (
@@ -65,6 +70,15 @@ def install_mocks(runtime):
 def verify(entry):
     adapter, _, repo, seconds = PROFILES[entry["task"]]
     manifest = entry["manifest"]
+    if entry["task"] in {"audio_flamingo", "music_flamingo", "omni_3b"}:
+        if entry.get("provisioning") != CONTRACT:
+            raise ValueError("Revalidate this specialist against the current worker")
+        if entry["task"] == "audio_flamingo" and manifest["id"] == THINK:
+            adapter = THINK
+        if manifest["id"] != adapter:
+            raise ValueError("Invalid deployment identity")
+    if entry["task"] == "omni_7b":
+        raise ValueError("No qualified 7B deployment on this host")
     profile = manifest["profile"]
     if (
         entry["repository"] != repo
@@ -74,7 +88,9 @@ def verify(entry):
         or manifest["max_input_seconds"] > seconds
     ):
         raise ValueError("Wrong specialist profile")
-    if "flamingo" in adapter and profile["commercial_ok"]:
+    if ("flamingo" in adapter or entry["task"] == "omni_3b") and profile[
+        "commercial_ok"
+    ] is not False:
         raise ValueError("Research weights")
     if (
         not profile["commercial_ok"]
@@ -82,6 +98,13 @@ def verify(entry):
     ):
         raise ValueError("Research profile disabled")
     if entry["task"] == "bioacoustics":
+        if (
+            manifest["components"][0]["id"] == PERCH_EXPORT
+            or manifest["components"][0]["revision"] == PERCH_REVISION
+        ):
+            raise ValueError(
+                "This Perch export requires CUDA and separate qualification"
+            )
         if (
             profile["runtime_backend"] != "tf"
             or entry["labels"] not in entry["files"]
@@ -102,6 +125,7 @@ def verify(entry):
 
 def options(task, entry, request):
     opts = dict(
+        variant=entry.get("variant"),
         mock=entry["repository"].startswith("mock-"),
         question=request.get("question"),
         device=entry["manifest"].get("profile", {}).get("runtime_backend", "cpu"),

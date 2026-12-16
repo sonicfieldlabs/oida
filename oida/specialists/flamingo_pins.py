@@ -1,0 +1,47 @@
+"""SHA-256 of the reviewed runtime files at each upstream revision."""
+
+PINS = {
+    "audio-flamingo-3-hf": {
+        "revision": "7d4bae64ee29878af6504ae6f6bb3e40492838ad",
+        "files": {
+            ".gitattributes": "3153389f404ec8b8e65c9517f05b7e077d8744940fc43d84187400ad16b756f5",
+            "README.md": "1c03086b016df1ebb5f8da143e8da315875acda0054818c74c70826a31da7737",
+            "added_tokens.json": "471e864795cf6fb1977076bbd16ed8a4642e0f617b159260f0b1166f5c64dfb6",
+            "chat_template.jinja": "e0decdf286563b84cd266c60effd4cfb4256a0d4e128487a382602ddef1ff269",
+            "config.json": "547254e919aad4846ddd90340f30a9a935c3c4d033fead9cc1121ecdd3b13ef7",
+            "generation_config.json": "d6b329f8e2422195fda3ea6a5257035de7d973e3e6c2a664b86bbed6c03b367d",
+            "merges.txt": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
+            "model-00001-of-00004.safetensors": "df42e51f121d243a7bbfb253ba2d388046b6b9abb33b7770c789d431c04d21bf",
+            "model-00002-of-00004.safetensors": "36f6299c1e3137d431cf61044537c4dda0627d7092a5a44b5ce72eca4dcc56da",
+            "model-00003-of-00004.safetensors": "1e0c90ec3232d5a54c8722b19487fa2a117463fcd662ff6e93bab9970d0fe2f7",
+            "model-00004-of-00004.safetensors": "4050632946b7c60cf2855d9d7628589639bd06bc2d5d45a58988fe97c7d98af2",
+            "model.safetensors.index.json": "3f5c8f9d6180a27f734c754b4be5d60dfd3a9e86a912e4b95760f633414e8c9a",
+            "processor_config.json": "0fda61e0f2a823aa5a1f0dd0ded8d0ced97ed0861ecaf9072c5b50758de5c23a",
+            "special_tokens_map.json": "9d47cba180617d9fe8f6a2424d38bab8c82a995dc6a3f3527a9f23c53d437845",
+            "static/NVIDIA_OneWay_Noncommercial_License.docx": "16953209132ffe98acd132bd6764b2de1b2a64cb970ca76442c5fa678a0d8c98",
+            "think/adapter_config.json": "1ff9a918d6731db278831af845b7b56e7427d3c4c8e87e5907bf386ad79f5bcb",
+            "think/adapter_model.safetensors": "d680dd51b647dad0dd0c1b48399274b4936f5a926f0010fd702b1e00a959fff4",
+            "think/config.json": "047ca89b39d08f9ce45be2573e3ce14a154140c074f659ca728a580de47f0699",
+            "think/non_lora_trainables.bin": "e858f7cc439285d42948737e413fceac35fd0eea0a050195337bc8593c0b2736",
+            "tokenizer.json": "1f14d54ac619b8d778bec7ddcc5d247a2148ffd16d1ee43a07d2d350bb4bec72",
+            "tokenizer_config.json": "09a07bd13014f7bc894cab10bd750ad9b7a52daf1061df5a3fd63000de9d8772",
+            "vocab.json": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
+        },
+    },
+    "music-flamingo-2601-hf": {
+        "revision": "6b5be086d52f65a1e204cb0faf70bf54e2741ecd",
+        "files": {
+            ".gitattributes": "686570620c6854955d2100697aefd50967d899e6a0e7e76040b473cdea02d700",
+            "README.md": "7ff56e521d62322b75168165e1d1d3817a9cc3b6513895311417e8ff7266e670",
+            "chat_template.jinja": "0510172a913b546ad9566f48de4294472f698d7118b89bab92bf637def165e9f",
+            "config.json": "defa38315e9ce8571a720b5ff783747a819877d35d254616dc643032fb71d915",
+            "generation_config.json": "72909beeb6b272d61534c75cfea0a22fb30b8147d7fa699958e9ebef39d827e9",
+            "model.safetensors": "4da26452d3978503fb064023a69f7867a1f235a2a5a89d3d9146ebf2e04eb15b",
+            "processor_config.json": "23237706171efb429a11702c40fab1d0222c4d21cbf5749f6923741eed6a40ca",
+            "static/NVIDIA OneWay Noncommercial License_22Mar2022 (academic).docx": "e5a00f533da5998bd44f27d3eff3d47014c5e0ffec1b87f1514f7fa9309c5d2a",
+            "static/NVIDIA-OneWay-Noncommercial-License_22Mar2022-academic.docx": "e5a00f533da5998bd44f27d3eff3d47014c5e0ffec1b87f1514f7fa9309c5d2a",
+            "tokenizer.json": "a64cc913679c6eaf01ba137504e15a55d174d590944fe06f7b3899b2ae82de31",
+            "tokenizer_config.json": "21a4a5fe5295aa97c7dac19e4fcaf0bd39e547f16de33a30cb34a9122b782e6f",
+        },
+    },
+}

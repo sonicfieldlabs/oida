@@ -330,8 +330,8 @@ class BudgetLedger:
 
     @property
     def config(self) -> BudgetConfig:
-        with self.lock:
-            return self._load_config()
+        with self.lock, self._read_db() as db:
+            return self._load_config(db)
 
     def quote(
         self,
@@ -662,7 +662,7 @@ class BudgetLedger:
     ) -> bool:
         """Check whether provider and model have established account readiness via probe."""
         with self.lock:
-            with self._db() as db:
+            with self._read_db() as db:
                 row = db.execute(
                     "SELECT status,fingerprint FROM probes WHERE provider_id=? AND model_id=?",
                     (provider_id, model_id),

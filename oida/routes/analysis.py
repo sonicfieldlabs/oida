@@ -144,8 +144,8 @@ def build_router(
         return api.cluster(body)
 
     @router.get("/embeddings/status")
-    def status(model_id: str | None = None):
-        return api.status(model_id)
+    def status(model_id: str | None = None, catalog_only: bool = False):
+        return api.discovery(model_id) if catalog_only else api.status(model_id)
 
     @router.post("/embeddings/jobs/{job_id}/cancel")
     def cancel(job_id: str, model_id: str | None = None):

@@ -2,6 +2,7 @@
 
 import math
 from oida.reasoning.evidence import safe_external_text
+from oida.specialists.observations import TASKS, checked_claims
 
 
 def project(lanes):
@@ -13,15 +14,31 @@ def project(lanes):
             continue
         evidence = lane.get("evidence")
         task = lane.get("task")
-        if not isinstance(evidence, dict):
+        if not isinstance(task,str) or not isinstance(evidence, dict):
             continue
         result = evidence.get("result")
         if not isinstance(result, dict):
             continue
-        if task not in {"tag_events", "track_beats", "transcribe", "speech_quality"}:
+        if task not in TASKS and task not in {"tag_events", "track_beats", "transcribe", "speech_quality"}:
             continue
         data = {}
-        if task == "transcribe":
+        if task in TASKS:
+            claims = checked_claims(result)
+            if not claims or result.get("mock"):
+                continue
+            rows = []
+            for row in claims[:6]:
+                caption = safe_external_text(row["text"], limit=200)
+                if caption:
+                    rows.append(dict(start_seconds=row["start_seconds"], end_seconds=row["end_seconds"],
+                                     source_start_seconds=row["source_start_seconds"],
+                                     source_end_seconds=row["source_end_seconds"], text=caption))
+            if not rows:
+                continue
+            data = dict(contract=result["contract"], duration_seconds=result["duration_seconds"],
+                        source_offset_seconds=result["source_offset_seconds"], hypotheses=rows,
+                        limitation="Excerpt-relative model hypotheses. Timing and descriptions may be incomplete or incorrect.")
+        elif task == "transcribe":
             data["text"] = safe_external_text(result.get("text"), limit=2000)
         elif task == "tag_events":
             data["labels"] = [

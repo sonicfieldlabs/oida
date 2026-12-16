@@ -98,6 +98,9 @@ def build_router(ctx) -> APIRouter:
         event = apply_current_conversation_covenant(event)
         if background.config.incognito or event.get("privacy_mode") == "incognito" or covenant_blocks_untyped_prose(event.get("covenant")):
             raise HTTPException(423, "Current privacy or covenant prevents whole-result expansion")
+        from oida.specialists.observations import disclose
+
+        event = disclose(event, covenant_store.engine)
         event = redact_event_audio_for_policy(event, str(event.get("raw_audio_policy") or "external_ref"))
         if response_mode == "summary":
             if offset or limit != 4096 or sha256 is not None:

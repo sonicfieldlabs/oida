@@ -13,24 +13,25 @@
     },
     {
       "distribution": "akousma",
-      "version": "0.11.3",
-      "wheel": "vendor/akousma-0.11.3-py3-none-any.whl",
-      "sha256": "6e52a61cbade26e46d53c0d83bf876b21d85b8d2cd691224aead08597a5ba92e",
+      "version": "0.11.4",
+      "wheel": "vendor/akousma-0.11.4-py3-none-any.whl",
+      "sha256": "0075d502a35b164e9b3356888887d588ff72fdc327fc26fa6fefd1d8576f0791",
       "source_repository": "earworm",
-      "base_commit": "67c4cd61943830e88b1f81f0572d17b144bd2155",
+      "base_commit": "c8a448e33bfa71fb223c6dec54f077e9f868aebd",
       "build_state": "Local source snapshot over base_commit. Hatchling 1.33.0 with SOURCE_DATE_EPOCH=1796947200. Unpublished.",
       "published": false,
-      "source_inventory_sha256": "c730c25d7e2050182d805b82cbe6891c52ae8ccbc99502958b8d423fcb5149dc"
+      "source_inventory_sha256": "d180658e9afb80e9e7f9b78e8fd72d9eb965652d8d2d2d2fab545abd54ea3ded"
     },
     {
       "distribution": "akousmata",
-      "version": "0.10.4",
-      "wheel": "vendor/akousmata-0.10.4-py3-none-any.whl",
-      "sha256": "3941ba0a84ef3584be5a42ba0299a40bcd2f6af4aae3ac52e1ede9ec2d9a25f8",
+      "version": "0.10.6",
+      "wheel": "vendor/akousmata-0.10.6-py3-none-any.whl",
+      "sha256": "346e9b6414c8cf4a66e46e6d48e7721b712c12ca8e3f954cbad50aeff743dab5",
       "source_repository": "akousmata",
-      "base_commit": "523c573d25ed039eaa801616804e9aa11c1e8b15",
-      "build_state": "Local development wheel built with uncommitted changes over base_commit. Unpublished.",
-      "published": false
+      "base_commit": "2d561d4eb42668161bb871ae191db65d2591a9a2",
+      "build_state": "Local source snapshot over base_commit. Hatchling 1.33.0 with SOURCE_DATE_EPOCH=1796947200. Unpublished.",
+      "published": false,
+      "source_inventory_sha256": "8cbd830bb2682e1fba0f32ca4b3180ccdacc39bc2d0bf9c5de7150719fd5eb37"
     }
   ]
 }

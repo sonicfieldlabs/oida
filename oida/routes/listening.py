@@ -77,6 +77,8 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
     remember_event = ctx.remember_event
     resolve_moss_model = ctx.resolve_moss_model
     specialists = ctx.specialists
+    from oida.specialists.catalog import SpecialistCatalog
+    specialist_catalog = SpecialistCatalog(specialists)
 
     def audio_health() -> dict:
         from oida.audio_decisions import health
@@ -178,6 +180,9 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
 
     @router.get("/listening/options")
     def listening_options():
+        return _listening_options(admission_status())
+
+    def _listening_options(snapshot):
         models = []
         seen = set()
         descriptors = moss_model_descriptors()
@@ -206,13 +211,14 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                     ),
                     size_gb=checkpoint_meta.get("size_gb"),
                     installed=bool(metadata.get("installed")),
+                    configured=bool(metadata.get("configured")),
                     loaded=bool(metadata.get("loaded")),
                     available=config.profile != "stub"
                     and bool(metadata.get("available")),
                     qualification_level="local_runtime_detected",
                 )
             )
-        from oida.reasoning.model_catalog import MODEL_SPECS, find_model_spec
+        from oida.reasoning.model_catalog import MODEL_SPECS, describe_audio, find_model_spec
         from oida.reasoning.contracts import ProviderLocality
 
         # Preserve legacy IDs while advertising the equivalent explicit selector.
@@ -227,12 +233,12 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
             if spec is not None and spec.selectable:
                 row["audio_model"] = audio_selector(spec).model_dump()
                 row["catalogued"] = True
+            target = resolve_moss_model(row["id"])
+            if target and target in {config.instruct_model, config.thinking_model}:
+                row["configured"] = True
+            describe_audio(row, spec, snapshot, profile=config.profile, local_target=target)
         configured = reasoning_settings.load()
-        budget_state = reasoning_budget.state()
-        budget_enabled = bool(
-            budget_state.get("enabled", False)
-            or budget_state.get("config", {}).get("enabled", False)
-        )
+        budget_enabled = reasoning_budget.config.enabled
         import sys
 
         is_mac = sys.platform == "darwin"
@@ -276,7 +282,12 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                 for descriptor in descriptors
             )
 
-            if not spec.selectable:
+            code = "unverified"
+            if spec.integration_status == "experimental_bridge_required":
+                avail = False
+                code = "adapter_required"
+                unavail_reason = "An audio input and text response bridge must be qualified locally."
+            elif not spec.selectable:
                 avail = False
                 unavail_reason = "Adapter or model runtime qualification pending"
             elif local_installed and config.profile != "stub":
@@ -286,26 +297,35 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                 spec.provider_id in {"local_audio", "oida_moss"}
                 or spec.locality == ProviderLocality.LOCAL
             ):
-                if is_mac and any(
+                if spec.provider_id == "oida_moss" and not local_installed:
+                    avail = False
+                    code = "not_installed"
+                    unavail_reason = "The local checkpoint is not installed."
+                elif is_mac and "macos-mps" not in spec.platforms and any(
                     p in spec.platforms
                     for p in ("linux-cuda12", "cuda-sglang", "linux-cuda-sglang")
                 ):
                     avail = False
+                    code = "unsupported_platform"
                     unavail_reason = "Requires dedicated Linux/CUDA host running SGLang; unsupported on macOS MPS"
                 else:
                     avail = False
                     unavail_reason = "Local deployment qualification pending"
             elif not budget_enabled:
                 avail = False
+                code = "trial_disabled"
                 unavail_reason = "Cloud listening trial is not enabled"
             elif not prov_enabled:
                 avail = False
+                code = "provider_disabled"
                 unavail_reason = f"{spec.provider_id} provider is disabled"
             elif has_cred is False:
                 avail = False
+                code = "credential_missing"
                 unavail_reason = f"{spec.provider_id} API key is not configured"
             elif not probed:
                 avail = False
+                code = "probe_pending"
                 unavail_reason = "Model probe pending"
             else:
                 avail = True
@@ -354,15 +374,23 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                     },
                 )
             )
+            describe_audio(models[-1], spec, snapshot, profile=config.profile,
+                           local_target=local_target,
+                           refusal=None if avail else (code, unavail_reason))
         from akouo_contract.listening_tasks import compound_listening_routes
 
         import os
         from oida.specialist_contract import MAX_SPECIALISTS, SPECIALIST_TASKS
 
+        engine_info = engine_status()
+        engine_info["available_models"] = [
+            {k: v for k, v in item.items() if k != "path"}
+            for item in engine_info["available_models"]
+        ]
         return dict(
             models=models,
-            engine=engine_status(),
-            specialist_tasks=specialists.options(),
+            engine=engine_info,
+            specialist_tasks=specialist_catalog.options(snapshot),
             processing_handoff=bool(os.getenv("OIDA_GERM_URL") and os.getenv("OIDA_GERM_OUTPUT_ROOT")),
             specialist_registry={
                 "contract": "oida/listening-specialists/v1",
@@ -382,12 +410,15 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
 
     @router.get("/capabilities")
     def model_capabilities():
+        snapshot = admission_status()
+        options = _listening_options(snapshot)
         return dict(
             contract="listening-stack/capability-catalog/v1",
             owner="oida",
-            legacy_models=listening_options()["models"],
+            legacy_models=options["models"],
+            specialist_tasks=options["specialist_tasks"],
             deployments=app.state.model_deployments.catalog(),
-            admission=admission_status(),
+            admission=snapshot,
             legacy_policy="Existing model settings preserved; catalog availability is not deployment validation",
         )
 
@@ -398,7 +429,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
         return execute_listen_event(req)
 
     def execute_listen_event(
-        req: ListenEventRequest, *, file_window=None, native_analysis=None
+        req: ListenEventRequest, *, file_window=None, native_analysis=None, original_answers=None
     ) -> dict[str, object]:
         from oida.engine_base import use_listening_model
 
@@ -421,11 +452,11 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
         )
         with use_listening_model(model), use_audio_model(req.audio_model):
             return run_listen_event(
-                req, file_window=file_window, native_analysis=native_analysis
+                req, file_window=file_window, native_analysis=native_analysis, original_answers=original_answers
             )
 
     def run_listen_event(
-        req: ListenEventRequest, *, file_window=None, native_analysis=None
+        req: ListenEventRequest, *, file_window=None, native_analysis=None, original_answers=None
     ) -> dict[str, object]:
         try:
             checkpoint()
@@ -692,12 +723,17 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                         chunk_seconds=config.moss_chunk_seconds,
                         overlap_seconds=_chunk_overlap(config),
                     )
+            origin = metadata.get("file_window") or metadata.get("live_window") or {
+                "start_seconds": 0, "clock": "source asset time"
+            }
             with stage("specialists"):
                 specialist_evidence = (
                     specialists.execute(
                         path,
                         req.specialist_tasks,
                         asset_id=segment.id,
+                        original_answers=original_answers,
+                        source_offset_seconds=origin["start_seconds"],
                         covenant=covenant_engine,
                         source_sha256=segment.data_ref.sha256,
                         deep_options=dict(hop=req.hop_seconds,vectors=req.vectors,spatial=req.spatial,
@@ -714,11 +750,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                     else []
                 )
             for lane in specialist_evidence:
-                lane["time_origin"] = (
-                    metadata.get("file_window")
-                    or metadata.get("live_window")
-                    or {"start_seconds": 0, "clock": "source asset time"}
-                )
+                lane["time_origin"] = origin
             checkpoint()
             current_checker = covenant_store.engine(override_name=req.covenant)
             if current_checker is not None:
@@ -840,7 +872,8 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                 # into retaining ordinary incognito sessions.
                 background.finish_action(None)
             else:
-                background.finish_action(event)
+                may_retain = not (current_checker and current_checker.forbids_retention("memory"))
+                background.finish_action(event if may_retain else None)
                 broadcaster.publish(
                     "listen_completed",
                     {"listening_event": event, "route_preset": preset.id},
@@ -1111,9 +1144,11 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                 400,
                 "Ephemeral delivery requires incognito, no storage, no recognition and remember=false",
             )
+        # Keep originals off the event, history, operation journal and broadcaster.
+        originals = {} if req.remember and req.privacy_mode != "incognito" else None
         try:
             result = execute_listen_event(
-                req, file_window=file_window, native_analysis=native_analysis
+                req, file_window=file_window, native_analysis=native_analysis, original_answers=originals
             )
         except HTTPException as exc:
             if exc.status_code != 423:
@@ -1162,9 +1197,14 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
         elif req.remember and req.privacy_mode != "incognito":
             from oida.stage_timing import stage
 
+            # History was published before the durable writes. Keep partial IDs out
+            # of concurrent history snapshots until both stores have answered.
+            event = {**event, "memory": dict(event.get("memory") or {})}
+            result["listening_event"] = event
             with stage("remember"):
                 remembered = remember_event(
                     event,
+                    original_answers=originals,
                     native_analysis=native_analysis,
                     user_notes=req.user_notes,
                     human_listener_id=req.human_listener_id,
@@ -1174,6 +1214,11 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                     declared_circuit=req.declared_circuit,
                 )
             trace = remembered["trace"]
+            background.record_memory_links(
+                event["id"], trace_id=trace["id"],
+                akousma_id=event["memory"].get("akousma_id"),
+                human_akousma_id=event["memory"].get("human_akousma_id"),
+            )
         if native_analysis is not None and req.aperture.views:
             saved_native = bool(remembered and remembered.get("akousma_id"))
             event["acoustics"]["retention_status"] = (

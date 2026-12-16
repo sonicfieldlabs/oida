@@ -191,13 +191,13 @@ def create_app(
     )
     local_engine = build_engine(config)
     live = LiveManager()
-    memory = AkousmataStore()
     covenant_store = CovenantStore(config.data_dir)
+    memory = AkousmataStore(current_policy=covenant_store.engine)
     from oida.audio_decisions import AudioDecisionSettings
 
     audio_settings = AudioDecisionSettings(config.data_dir / "audio-decisions.json")
     listening_identity_store = ListeningIdentityStore(config.data_dir)
-    background = BackgroundRuntime()
+    background = BackgroundRuntime(current_policy=covenant_store.engine)
     from oida.local_passages import LocalPassages, install_denial_handler, local_passage_router
     local_passages = LocalPassages.from_environment()
     conversations = ConversationStore(config.data_dir / "sessions" / "conversations",
@@ -1028,6 +1028,7 @@ def create_app(
         *,
         tags: list[str] | None = None,
         native_analysis=None,
+        original_answers=None,
         user_notes: str | None = None,
         human_listener_id: str | None = None,
         human_display_name: str | None = None,
@@ -1038,11 +1039,17 @@ def create_app(
         Akousmata store. The UI calls both simply "Memory"; callers still get
         the legacy trace id while newer surfaces can navigate the shared record.
         """
+        if event.get("specialist_evidence"):
+            from oida.specialists.observations import disclose
+            checker = covenant_store.engine()
+            if checker and checker.forbids_retention("memory"):
+                raise HTTPException(423, "Specialist memory withheld by current covenant")
+            event["specialist_evidence"] = disclose(event, covenant_store.engine)["specialist_evidence"]
         memory_block = (
             event.get("memory") if isinstance(event.get("memory"), dict) else {}
         )
         event["memory"] = memory_block
-        trace = memory.remember(event, user_notes=user_notes, tags=tags)
+        trace = memory.remember(event, user_notes=user_notes, tags=tags, original_answers=original_answers)
         memory_block["saved_trace_id"] = trace["id"]
         akousma_id: str | None = None
         human_akousma_id: str | None = None
