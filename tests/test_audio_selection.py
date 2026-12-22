@@ -59,7 +59,7 @@ def test_override_all_passes_without_mutating_roles(tmp_path):
         secrets=DictSecrets({("google", "api_key"): "fixture"}),
     )
     before = router.settings_store.load()
-    with use_audio_model(selection()):
+    with use_audio_model(selection()), router.request_policy(allow_external_source=True, allow_external_speech=True):
         for recipe in [INSTRUCT_CAPTION, THINKING_REASONING]:
             result = router.generate(str(_audio(tmp_path)), "Describe", recipe)
             assert result.text == "a bell"
@@ -106,7 +106,7 @@ def test_explicit_failures_never_fallback(tmp_path, case):
     with (
         use_audio_model(selection()),
         router.request_policy(
-            privacy_mode="incognito" if case == "incognito" else "ephemeral"
+            allow_external_source=True, allow_external_speech=True, privacy_mode="incognito" if case == "incognito" else "ephemeral"
         ),
     ):
         with pytest.raises(EngineUnavailable):
@@ -289,7 +289,7 @@ def test_qwen_sse_usage_text_only_and_model_identity(tmp_path, actual):
         secrets=DictSecrets({("alibaba", "api_key"): "fixture"}),
     )
     chosen = selector(find_model_spec("alibaba", "qwen3.5-omni-flash"))
-    with use_audio_model(chosen):
+    with use_audio_model(chosen), router.request_policy(allow_external_source=True, allow_external_speech=True):
         if actual == "wrong-model":
             with pytest.raises(EngineUnavailable, match="different model"):
                 router.generate(str(_audio(tmp_path)), "Describe", INSTRUCT_CAPTION)

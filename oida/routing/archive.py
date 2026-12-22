@@ -240,3 +240,63 @@ def inquiry(workspace, identifier, selected_refs=None):
     value["sha256"] = hashlib.sha256(canonical(value).encode()).hexdigest()
     value["available_relations"] = [{"record_ref": ref["record_ref"], "state": ref["state"]} for ref in view.get("references", [])][:16]
     return value
+
+
+def external_accounts(workspace, identifiers):
+    """A bounded machine-account projection, rederived under current disclosure policy.
+
+    Return no paths, annotations, human accounts, transcripts, raw measurements or audio.
+    The two digests bind the canonical record and the permitted view independently.
+    """
+    from oida.routing.service import record_digest
+
+    if not 1 <= len(identifiers) <= 9 or len(set(identifiers)) != len(identifiers):
+        raise HTTPException(400, "Choose between one and nine distinct accounts")
+    accounts = []
+    for ref in identifiers:
+        record = archive_state(workspace, ref)["record"]
+        if not record:
+            raise HTTPException(423, "A selected account is unavailable")
+        provenance = record.get("provenance") or {}
+        audit = (record.get("auditum") or {}).get("listenings") or []
+        modules = record.get("listening") or {}
+        if (
+            provenance.get("originating_app") not in {"khipu", "oida"}
+            or provenance.get("origin") not in {"file", "generated", "live-input", "system-output"}
+            or provenance.get("consent_status") in {"restricted", "withdrawn", "denied"}
+            or not audit or any(item.get("listener_type") == "human" for item in audit)
+            or "oida.human" in modules
+        ):
+            raise HTTPException(423, "Only permitted machine listening accounts can be selected")
+        event = workspace.event_policy(retained_event(deepcopy(record)))
+        if event.get("privacy_mode") == "incognito" or covenant_blocks_untyped_prose(event.get("covenant")):
+            raise HTTPException(423, "The covenant withholds this account")
+        observations = []
+        for route in event.get("routes") or []:
+            group = (route.get("structured") or {}).get("claim_summary") or {}
+            for item in group.get("undetermined") or []:
+                if len(observations) == 6:
+                    break
+                text = safe_external_text(item.get("statement"), limit=360)
+                if text and text not in observations:
+                    observations.append(text)
+        limitations = []
+        for module in modules.values():
+            payload = module.get("payload") or {}
+            if not isinstance(payload, dict) or payload.get("contract") != "akouo/agent-report/v0.1":
+                continue
+            for item in (payload.get("limitations") or [])[:3]:
+                text = safe_external_text(item, limit=200)
+                if text:
+                    limitations.append(text)
+        window = (modules.get("oida.listen") or {}).get("payload", {}).get("file_window") or {}
+        summary = safe_external_text((event.get("aggregate") or {}).get("short_summary"), limit=600)
+        if not summary and not observations:
+            raise HTTPException(423, "No permitted listening evidence")
+        accounts.append(dict(
+            record_ref=ref, record_sha256=record_digest(record), event_sha256=record_digest(event),
+            origin=provenance["origin"], source_sha256=window.get("source_sha256"),
+            start_seconds=window.get("start_seconds"), seconds=window.get("duration_seconds"),
+            summary=summary, observations=observations, limitations=limitations[:3],
+        ))
+    return {"contract": "oida/external-accounts/v1", "accounts": accounts}

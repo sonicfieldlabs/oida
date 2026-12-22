@@ -50,7 +50,7 @@ def test_router_caps_actual_output_and_reserves_prompt_text(tmp_path):
     router, _, ledger = _setup_test_router(tmp_path, transport=transport)
     ledger.configure(dict(max_output_tokens_per_call=32))
     selected = selector(find_model_spec("google", "gemini-3.5-flash-lite"))
-    with use_audio_model(selected):
+    with router.request_policy(allow_external_source=True, allow_external_speech=True), use_audio_model(selected):
         router.generate(str(_audio(tmp_path)), "x" * 4096, replace(INSTRUCT_CAPTION, max_new_tokens=2048))
     assert transport.calls[0]["payload"]["generationConfig"]["maxOutputTokens"] == 32
     row = ledger.state()["reservations"][0]
@@ -61,7 +61,7 @@ def test_router_caps_actual_output_and_reserves_prompt_text(tmp_path):
 def test_malformed_provider_output_remains_charged_and_no_retry(tmp_path):
     transport = FakeTransport({"error": "bad"})
     router, local, ledger = _setup_test_router(tmp_path, transport=transport)
-    with use_audio_model(selector(find_model_spec("google", "gemini-3.5-flash-lite"))), pytest.raises(EngineUnavailable):
+    with router.request_policy(allow_external_source=True, allow_external_speech=True), use_audio_model(selector(find_model_spec("google", "gemini-3.5-flash-lite"))), pytest.raises(EngineUnavailable):
         router.generate(str(_audio(tmp_path)), "Describe", INSTRUCT_CAPTION)
     assert len(transport.calls) == 1 and not local.calls
     assert ledger.state()["reservations"][0]["status"] == "unresolved"

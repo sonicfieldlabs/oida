@@ -47,7 +47,10 @@ LEASE_SWEEP_SECONDS = 5.0
 
 class AcquisitionRequest(BaseModel):
     audio_model: AudioModel | None = None
-    allow_external_audio: bool = False
+    allow_external_audio: bool = Field(default=False, strict=True)
+    allow_external_speech: bool = Field(default=False, strict=True)
+    allow_external_text: bool = Field(default=False, strict=True)
+    allow_external_memory: bool = Field(default=False, strict=True)
     passes: (
         list[Literal["transcribe", "events", "caption", "speech", "music"]] | None
     ) = Field(default=None, max_length=5)
@@ -96,7 +99,10 @@ class LeaseListenRequest(BaseModel):
     acquisition_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,80}$")
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     audio_model: AudioModel | None = None
-    allow_external_audio: bool = False
+    allow_external_audio: bool = Field(default=False, strict=True)
+    allow_external_speech: bool = Field(default=False, strict=True)
+    allow_external_text: bool = Field(default=False, strict=True)
+    allow_external_memory: bool = Field(default=False, strict=True)
     passes: (
         list[Literal["transcribe", "events", "caption", "speech", "music"]] | None
     ) = Field(default=None, max_length=5)
@@ -497,6 +503,9 @@ def source_router(
                             response_mode=req.response_mode,
                             model_id=req.model_id,
                             allow_external_audio=req.allow_external_audio,
+                            allow_external_speech=req.allow_external_speech,
+                            allow_external_text=req.allow_external_text,
+                            allow_external_memory=req.allow_external_memory,
                             passes=req.passes,
                             context_refs=req.context_refs,
                             focus_question=req.focus_question,
@@ -853,6 +862,9 @@ def source_router(
                         response_mode=req.response_mode,
                         model_id=req.model_id,
                         allow_external_audio=req.allow_external_audio,
+                        allow_external_speech=req.allow_external_speech,
+                        allow_external_text=req.allow_external_text,
+                        allow_external_memory=req.allow_external_memory,
                         passes=req.passes,
                         context_refs=req.context_refs,
                         focus_question=req.focus_question,

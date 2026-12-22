@@ -66,7 +66,12 @@ def retained_event(record):
             inherited = []
             for feature in payload.get('features', [])[:40]:
                 claim = deepcopy(feature.get('claim') or {})
-                claim['statement'] = 'Retained digital measurement: ' + str(claim.get('statement') or '')[:3000]
+                category = feature.get("category")
+                if category not in ("measured", "interpreted", "inferred", "speculative", "undetermined"):
+                    category = "undetermined"
+                claim["statement"] = (
+                    f"Retained {category} account: " + str(claim.get("statement") or "")[:3000]
+                )
                 claim.update(source='memory', confidence='undetermined')
                 inherited.append(claim)
             if inherited:

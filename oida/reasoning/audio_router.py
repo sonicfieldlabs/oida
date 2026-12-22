@@ -142,7 +142,11 @@ class AudioRequestPolicy:
     covenant_block: dict[str, Any] | None = None
     listening_identity: ListeningIdentitySnapshot = ListeningIdentitySnapshot.empty()
     source_type: str = "file"
-    allow_external_source: bool = True
+    allow_external_source: bool = False
+    allow_external_speech: bool = False
+    allow_external_text: bool = False
+    allow_external_memory: bool = False
+    includes_memory: bool = False
     stop_check: Callable[[], bool] | None = None
     deadline: float | None = None
     focus: str = ""
@@ -214,7 +218,11 @@ class RoutedAudioEngine(MossEngine):
         covenant_block: dict[str, Any] | None = None,
         listening_identity_snapshot: ListeningIdentitySnapshot | None = None,
         source_type: str = "file",
-        allow_external_source: bool = True,
+        allow_external_source: bool = False,
+        allow_external_speech: bool = False,
+        allow_external_text: bool = False,
+        allow_external_memory: bool = False,
+        includes_memory: bool = False,
         stop_check: Callable[[], bool] | None = None,
         deadline: float | None = None,
         focus: str = "",
@@ -232,7 +240,11 @@ class RoutedAudioEngine(MossEngine):
                 else self._read_listening_identity()
             ),
             source_type=str(source_type or "file"),
-            allow_external_source=bool(allow_external_source),
+            allow_external_source=allow_external_source is True,
+            allow_external_speech=allow_external_speech is True,
+            allow_external_text=allow_external_text is True,
+            allow_external_memory=allow_external_memory is True,
+            includes_memory=includes_memory is True,
             stop_check=stop_check,
             deadline=deadline,
             focus=focus,
@@ -838,6 +850,14 @@ class RoutedAudioEngine(MossEngine):
             and not policy.allow_external_source
         ):
             return "live microphone audio requires explicit external audio permission"
+        if policy.allow_external_source is not True:
+            return "this source requires explicit external audio permission"
+        if not policy.allow_external_speech:
+            return "this source requires explicit external speech permission"
+        if (policy.focus or policy.listening_identity.active) and not policy.allow_external_text:
+            return "listening identity or focus requires external text permission"
+        if policy.includes_memory and not (policy.allow_external_memory and policy.allow_external_text):
+            return "retained accounts require external text and memory permissions"
         historical = policy.covenant_block or {}
         applied = {str(value) for value in historical.get("rules_applied") or []}
         withheld = {
@@ -934,6 +954,8 @@ class RoutedAudioEngine(MossEngine):
                     self.request_policy(
                         source_type="file",
                         allow_external_source=True,
+                        allow_external_speech=True,
+                        listening_identity_snapshot=ListeningIdentitySnapshot.empty(),
                         deadline=time.monotonic() + 120,
                     ),
                 ):

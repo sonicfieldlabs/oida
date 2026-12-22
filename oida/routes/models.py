@@ -159,7 +159,10 @@ class ListenEventRequest(PathRequest):
     source_label: str | None = None
     device_id: str | None = None
     raw_audio_policy: str | None = None
-    allow_external_audio: bool = False
+    allow_external_audio: bool = Field(default=False, strict=True)
+    allow_external_speech: bool = Field(default=False, strict=True)
+    allow_external_text: bool = Field(default=False, strict=True)
+    allow_external_memory: bool = Field(default=False, strict=True)
     # spec v1.2 capture semantics: how this listen was triggered relative to
     # time (past = ring-buffer slice before the trigger, future = window
     # recorded after it, live = open-ended) and where it was heard.
@@ -263,7 +266,10 @@ class ListenEventRerunRequest(OidaRequest):
     disabled_skill_ids: list[str] | None = None
     privacy_mode: str | None = None
     raw_audio_policy: str | None = None
-    allow_external_audio: bool = False
+    allow_external_audio: bool = Field(default=False, strict=True)
+    allow_external_speech: bool = Field(default=False, strict=True)
+    allow_external_text: bool = Field(default=False, strict=True)
+    allow_external_memory: bool = Field(default=False, strict=True)
     remember: bool = False
     comparison_signal_fields: list[str] | None = None
     comparison_min_abs_signal_delta: float | None = Field(default=None, ge=0)

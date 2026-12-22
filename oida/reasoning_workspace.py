@@ -389,7 +389,7 @@ class Workspace:
                 # Control owns the reasoning decision for its entire run. Keep
                 # global automatic expansion from overriding Off or duplicating On.
                 managed = str(reference.get("operation_id", "")).startswith(
-                    ("control-", "situated-", "discovery-")
+                    ("control-", "situated-", "discovery-", "dashboard-")
                 )
                 if first == sequence and not managed:
                     request_id = (

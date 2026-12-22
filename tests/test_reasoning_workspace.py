@@ -217,6 +217,8 @@ def test_control_run_owns_reasoning_without_changing_global_automatic(workspace)
     # Radio acquisitions use their own cancellation control, with the same ID.
     with controlled(Control(identifier="control-radio")):
         w.journal.record_reference("akm_two")
+    with controlled(Control(identifier="dashboard-file")):
+        w.journal.record_reference("akm_dashboard")
     w.scan()
     assert not w.values("reasoning_job")
     assert w.config()["enabled"] is True

@@ -290,6 +290,53 @@ def test_transformers_5_whisper_adapter_drops_only_null_head_masks() -> None:
         layer.forward("hidden", "mask", layer_head_mask="non-null")
 
 
+def test_moss_keeps_transformers_cache_across_audio_prefill_and_decode() -> None:
+    class MossModel:
+        def prepare_inputs_for_generation(self, input_ids, past_key_values=None, **kwargs):
+            return {
+                "input_ids": input_ids,
+                "past_key_values": past_key_values,
+                "audio_data": kwargs.get("audio_data"),
+                "audio_input_mask": kwargs.get("audio_input_mask"),
+            }
+
+    _adapt_moss_generation(MossModel)
+    model = MossModel()
+    cache = []  # An empty cache on the first step is still the caller's cache.
+    mask = SimpleNamespace(shape=(1, 3))
+    audio = object()
+    inputs = dict(cache=cache, audio_data=audio, audio_input_mask=mask)
+    prefill = model.prepare_inputs_for_generation(SimpleNamespace(shape=(1, 3)), **inputs)
+    assert prefill["past_key_values"] is cache
+    assert prefill["audio_data"] is audio
+    cache.append("audio context")
+
+    class Decode:
+        shape = (1, 4)
+
+        def __getitem__(self, key):
+            return "last token"
+
+    decoded = model.prepare_inputs_for_generation(Decode(), **inputs)
+    assert decoded["past_key_values"] is cache
+    assert decoded["input_ids"] == "last token"
+    assert decoded["audio_data"] is None
+    assert decoded["audio_input_mask"] is None
+    assert model.prepare_inputs_for_generation(None, cache)["past_key_values"] is cache
+    assert model.prepare_inputs_for_generation(None, past_key_values=cache)["past_key_values"] is cache
+
+
+def test_moss_native_cache_argument_stays_native() -> None:
+    class Native:
+        def prepare_inputs_for_generation(self, input_ids, cache=None, **kwargs):
+            assert "past_key_values" not in kwargs
+            return {"cache": cache}
+
+    _adapt_moss_generation(Native)
+    cache = object()
+    assert Native().prepare_inputs_for_generation(None, cache=cache)["cache"] is cache
+
+
 def test_transformers_5_generation_adapter_drops_replayed_audio() -> None:
     class FakeTensor:
         def __init__(self, length: int) -> None:

@@ -112,11 +112,22 @@ PRICING: tuple[PricingRow, ...] = (
 )
 
 
+class ProviderLimits(BaseModel):
+    """Optional cumulative limits inside the existing shared metered trial."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    calls: int = Field(ge=1, le=10_000)
+    audio_seconds: float = Field(gt=0, le=600_000)
+    concurrency: int = Field(ge=1, le=64)
+    output_tokens: int = Field(ge=1, le=10_000_000_000)
+
+
 class BudgetConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
     contract: str = TRIAL_BUDGET_CONTRACT
     enabled: bool = False
     total_ceiling_usd: float = Field(default=5.0, ge=0, le=5.0)
+    provider_limits: dict[str, ProviderLimits] = Field(default_factory=dict, max_length=128)
     per_provider_cap_usd: dict[str, float] = Field(default_factory=dict)
     max_calls: int = Field(default=64, ge=1, le=10_000)
     max_output_tokens_per_call: int = Field(default=4096, ge=16, le=1_000_000)
@@ -411,6 +422,7 @@ class BudgetLedger:
                 per_provider_committed_usd={
                     key: round(value, 6) for key, value in per_provider.items()
                 },
+                provider_limits=config.model_dump(mode="json")["provider_limits"],
                 calls_used=calls,
                 max_calls=config.max_calls,
                 reservations=reservations,
@@ -472,11 +484,29 @@ class BudgetLedger:
                     raise BudgetDenied(
                         f"Provider spending cap for {provider_id} would be exceeded"
                     )
+                limits = config.provider_limits.get(provider_id)
+                if limits is not None:
+                    used = pending = seconds = tokens = 0
+                    for status, raw in db.execute(
+                        "SELECT status,payload FROM reservations WHERE provider_id=? AND status!='released'",
+                        (provider_id,),
+                    ):
+                        row = json.loads(raw)
+                        used += 1
+                        pending += status == "reserved" or row.get("outcome") == "unknown_remote_outcome"
+                        # Older reservations lack duration. Charge their maximum legal window.
+                        seconds += row.get("audio_seconds", 60)
+                        tokens += row["max_output_tokens"]
+                    if used >= limits.calls or pending >= limits.concurrency:
+                        raise BudgetDenied("Provider call or concurrency limit reached")
+                    if seconds + audio_seconds > limits.audio_seconds or tokens + capped_output > limits.output_tokens:
+                        raise BudgetDenied("Provider duration or output token limit reached")
                 reservation_id = "res-" + uuid4().hex
                 payload = dict(
                     id=reservation_id,
                     provider_id=provider_id,
                     model_id=model_id,
+                    audio_seconds=audio_seconds,
                     reserved_usd=estimate["worst_case_usd"],
                     estimate=estimate,
                     max_output_tokens=capped_output,

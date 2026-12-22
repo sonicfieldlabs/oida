@@ -344,6 +344,7 @@ def test_historical_raw_audio_covenant_blocks_external_audio() -> None:
         )
 
         with router.request_policy(
+            allow_external_source=True, allow_external_speech=True,
             covenant_block={
                 "rules_applied": ["do_not_reveal:raw-audio"],
                 "withheld": [{"rule": "do_not_reveal", "subject": "raw-audio"}],
@@ -404,7 +405,8 @@ def test_google_audio_route_runs_after_explicit_opt_in() -> None:
             secrets=DictSecrets({("google", "api_key"): "secret"}),
         )
 
-        result = router.generate(str(_audio(root)), "Analyze the music.", MUSIC_REASONING)
+        with router.request_policy(allow_external_source=True, allow_external_speech=True):
+            result = router.generate(str(_audio(root)), "Analyze the music.", MUSIC_REASONING)
 
         assert result.text == "layered percussion"
         assert result.profile == "google-api"
@@ -434,7 +436,8 @@ def test_alibaba_audio_uses_streaming_text_output_and_a_base64_data_url() -> Non
             secrets=DictSecrets({("alibaba", "api_key"): "secret"}),
         )
 
-        result = router.generate(str(_audio(root)), "Analyze the music.", MUSIC_REASONING)
+        with router.request_policy(allow_external_source=True, allow_external_speech=True):
+            result = router.generate(str(_audio(root)), "Analyze the music.", MUSIC_REASONING)
 
         assert result.text == "music"
         assert not local.calls
@@ -494,7 +497,8 @@ def test_nvidia_large_audio_is_staged_then_deleted_without_exposing_a_path() -> 
         )
         path = _audio(root, size=200 * 1024)
 
-        result = router.generate(str(path), "Analyze the music.", MUSIC_REASONING)
+        with router.request_policy(allow_external_source=True, allow_external_speech=True):
+            result = router.generate(str(path), "Analyze the music.", MUSIC_REASONING)
 
         assert result.text == "staged analysis"
         assert not local.calls
@@ -553,11 +557,12 @@ def test_nvidia_asset_is_deleted_when_binary_upload_fails() -> None:
             binary_uploader=fail_upload,
         )
 
-        result = router.generate(
-            str(_audio(root, size=200 * 1024)),
-            "Describe deeply.",
-            settings=THINKING_REASONING,
-        )
+        with router.request_policy(allow_external_source=True, allow_external_speech=True):
+            result = router.generate(
+                str(_audio(root, size=200 * 1024)),
+                "Describe deeply.",
+                settings=THINKING_REASONING,
+            )
 
         assert result.text == "local observation"
         assert len(local.calls) == 1

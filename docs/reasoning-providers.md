@@ -128,6 +128,13 @@ dispatch rechecks both the enabled switch and exact configuration revision. Know
 pre-submission failures release reservations; ambiguous remote outcomes stay held for
 explicit reconciliation. The default ceiling is $5 and the ledger starts disabled.
 
+The optional `provider_limits` map adds per-provider ceilings for `calls`,
+`audio_seconds`, `concurrency` and `output_tokens`. Provide all four values for
+each constrained provider. The ledger counts reserved output ceilings and
+charges the maximum 60 seconds when an older receipt lacks a duration.
+A pending request or unknown remote outcome holds a concurrency slot.
+The global trial limits still apply.
+
 Thinking-token budgets are backend capabilities, not generic prompt hints. The
 embedded Transformers/MPS runtime does not implement the upstream sampling
 processor and rejects budgeted requests. The `cuda-server` profile supports a
@@ -218,6 +225,14 @@ default and is allowed only when all of these conditions hold:
 - **External audio models** is explicitly enabled;
 - the listen is not incognito; and
 - the active or pinned listening covenant does not withhold raw audio.
+
+Each request also needs `allow_external_audio` and
+`allow_external_speech` on the selected source, including files and streams.
+Unclassified audio may contain voices. An active listening identity or focus
+question also requires `allow_external_text`. Retained account references
+and reruns require both `allow_external_text` and `allow_external_memory`.
+Each flag is a strict boolean and defaults to false. The synthetic silence
+probe uses an empty listening identity.
 
 Oída sends audio bytes, never a local path. Providers normally receive a
 Base64 input; NVIDIA inputs above its small inline limit are staged as a
