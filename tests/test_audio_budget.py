@@ -184,13 +184,15 @@ def test_zero_outbound_requests_when_budget_denied():
         audio = _audio(root)
 
         # 1. Budget disabled -> fallback, 0 transport calls
-        res = router.generate(str(audio), "Describe", settings=INSTRUCT_CAPTION)
+        with router.request_policy(allow_external_source=True, allow_external_speech=True):
+            res = router.generate(str(audio), "Describe", settings=INSTRUCT_CAPTION)
         assert res.text == "local observation"
         assert len(transport.calls) == 0
 
         # 2. Budget exhausted -> fallback, 0 transport calls
         budget.update_config({"enabled": True, "total_ceiling_usd": 0.00001})
-        res = router.generate(str(audio), "Describe", settings=INSTRUCT_CAPTION)
+        with router.request_policy(allow_external_source=True, allow_external_speech=True):
+            res = router.generate(str(audio), "Describe", settings=INSTRUCT_CAPTION)
         assert res.text == "local observation"
         assert len(transport.calls) == 0
 
@@ -219,7 +221,7 @@ def test_reservation_settlement_and_receipt_enrichment():
         audio = _audio(root)
 
         sel = selector(find_model_spec("google", "gemini-3.5-flash-lite"))
-        with use_audio_model(sel):
+        with use_audio_model(sel), router.request_policy(allow_external_source=True, allow_external_speech=True):
             res = router.generate(
                 str(audio),
                 "Describe",
@@ -268,7 +270,7 @@ def test_unknown_remote_outcome_retains_full_reservation():
         audio = _audio(root)
 
         sel = selector(find_model_spec("google", "gemini-3.5-flash-lite"))
-        with use_audio_model(sel):
+        with use_audio_model(sel), router.request_policy(allow_external_source=True, allow_external_speech=True):
             with pytest.raises(EngineUnavailable):
                 router.generate(
                     str(audio),
@@ -311,7 +313,7 @@ def test_presubmission_failure_and_bounded_retry():
         audio = _audio(root)
 
         sel = selector(find_model_spec("google", "gemini-3.5-flash-lite"))
-        with use_audio_model(sel):
+        with use_audio_model(sel), router.request_policy(allow_external_source=True, allow_external_speech=True):
             with pytest.raises(EngineUnavailable):
                 router.generate(
                     str(audio),
@@ -353,7 +355,7 @@ def test_disable_between_unsubmitted_attempts_prevents_retry_and_releases():
         transport.budget = budget
         audio = _audio(root)
         selected = selector(find_model_spec("google", "gemini-3.5-flash-lite"))
-        with use_audio_model(selected):
+        with use_audio_model(selected), router.request_policy(allow_external_source=True, allow_external_speech=True):
             with pytest.raises(EngineUnavailable):
                 router.generate(str(audio), "Describe", settings=INSTRUCT_CAPTION)
         assert len(transport.calls) == 1
@@ -380,7 +382,7 @@ def test_cancellation_stops_before_and_after_dispatch():
         # 1. Stop check before dispatch: releases reservation, 0 transport calls
         sel = selector(find_model_spec("google", "gemini-3.5-flash-lite"))
         stopped = True
-        with use_audio_model(sel), router.request_policy(stop_check=lambda: stopped):
+        with use_audio_model(sel), router.request_policy(allow_external_source=True, allow_external_speech=True, stop_check=lambda: stopped):
             with pytest.raises(EngineUnavailable):
                 router.generate(str(audio), "Describe", settings=INSTRUCT_CAPTION)
         assert len(transport.calls) == 0
@@ -390,7 +392,7 @@ def test_cancellation_stops_before_and_after_dispatch():
         def stop_after():
             return len(transport.calls) > 0
 
-        with use_audio_model(sel), router.request_policy(stop_check=stop_after):
+        with use_audio_model(sel), router.request_policy(allow_external_source=True, allow_external_speech=True, stop_check=stop_after):
             with pytest.raises(EngineUnavailable):
                 router.generate(str(audio), "Describe", settings=INSTRUCT_CAPTION)
         # Transport was called and settled
@@ -419,6 +421,26 @@ def test_source_specific_external_admission():
 
         sel = selector(find_model_spec("google", "gemini-3.5-flash-lite"))
         with use_audio_model(sel):
+            with pytest.raises(EngineUnavailable, match="explicit external audio permission"):
+                router.generate(str(audio), "Describe", settings=INSTRUCT_CAPTION)
+            for kind in ("file", "library", "radio", "live_input", "unrecognized"):
+                with router.request_policy(source_type=kind):
+                    with pytest.raises(EngineUnavailable, match="explicit external audio permission"):
+                        router.generate(str(audio), "Describe", settings=INSTRUCT_CAPTION)
+            from oida.listening_identity import ListeningIdentityStore
+
+            identity = ListeningIdentityStore(root / "private")
+            identity.save("Private orientation.")
+            for extra, message in [
+                (dict(allow_external_speech=True, listening_identity_snapshot=identity.snapshot()), "text permission"),
+                ({}, "speech permission"),
+                (dict(allow_external_speech=True, focus="private"), "text permission"),
+                (dict(allow_external_speech=True, allow_external_text=True, includes_memory=True), "memory permissions"),
+            ]:
+                with router.request_policy(allow_external_source=True, **extra):
+                    with pytest.raises(EngineUnavailable, match=message):
+                        router.generate(str(audio), "Describe", settings=INSTRUCT_CAPTION)
+            assert not budget.state()["reservations"]
             # 1. Microphone without allow_external_source -> blocked
             with router.request_policy(
                 source_type="microphone", allow_external_source=False
@@ -433,7 +455,7 @@ def test_source_specific_external_admission():
 
             # 2. Microphone with allow_external_source -> admitted
             with router.request_policy(
-                source_type="microphone", allow_external_source=True
+                source_type="microphone", allow_external_source=True, allow_external_speech=True
             ):
                 res = router.generate(str(audio), "Describe", settings=INSTRUCT_CAPTION)
             assert res.text == "ok"
@@ -487,3 +509,18 @@ def test_failed_audio_probe_does_not_expose_provider_exception(tmp_path, monkeyp
         "error": "Audio probe failed; check provider configuration and availability",
     }
     assert not budget.is_probed("google", "gemini-3.5-flash-lite")
+
+
+@pytest.mark.parametrize("key,cap", [("calls", 1), ("audio_seconds", 2), ("concurrency", 1), ("output_tokens", 64)])
+def test_shared_per_provider_limit(tmp_path, key, cap):
+    first, second = BudgetLedger(tmp_path), BudgetLedger(tmp_path)
+    limits = dict(calls=4, audio_seconds=10, concurrency=2, output_tokens=256)
+    limits[key] = cap
+    first.configure(dict(enabled=True, provider_limits=dict(google=limits)))
+    request = dict(provider_id="google", model_id="gemini-3.5-flash-lite",
+                   audio_seconds=2, max_output_tokens=64, reference="one")
+    receipt = first.reserve(**request)
+    with pytest.raises(BudgetDenied, match="Provider"):
+        second.reserve(**dict(request, reference="two"))
+    first.release(receipt["id"], reason="not submitted")
+    assert second.reserve(**dict(request, reference="three"))["status"] == "reserved"

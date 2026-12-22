@@ -648,6 +648,14 @@ def routing_router(workspace, require_admin):
 
         return {"contract": "oida/archive-digests/v1", "views": archive_states(workspace, payload.ids)}
 
+    @router.post("/archive/evidence")
+    def external_evidence(payload: ArchiveDigestRequest, request: Request):
+        """Read-only projection. The caller separately authorizes external processing."""
+        require_admin(request)
+        from oida.routing.archive import external_accounts
+
+        return external_accounts(workspace, payload.ids)
+
     @router.post("/archive/visibility")
     def archive_visibility(payload: ArchiveVisibilityRequest, request: Request):
         """Batch current archive policy checks for a private Memory page.

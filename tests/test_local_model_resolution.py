@@ -34,6 +34,9 @@ def test_http_resolves_explicitly_configured_external_checkpoint(
     for key in list(os.environ):
         if key.startswith(("OIDA_", "HMM_", "AEAR_", "LISTENINGSTACK_WORKSPACE_")):
             monkeypatch.delenv(key)
+    # A parallel test may hold the shared heavy-compute lease. This fixture
+    # checks the local checkpoint selector with an idle resource pool.
+    monkeypatch.setenv("LISTENINGSTACK_RESOURCE_DIR", str(tmp_path / "resources"))
     checkpoint = tmp_path / "external" / "MOSS-Audio-4B-Instruct"
     checkpoint.mkdir(parents=True)
     if installed:

@@ -658,13 +658,19 @@ def _adapt_moss_whisper_layers(model) -> None:
 
 
 def _adapt_moss_generation(model_cls: type) -> None:
-    """Keep one-shot audio inputs out of cached Transformers 5 decode steps."""
+    """Keep the audio context in the decode cache without replaying the audio."""
     prepare = model_cls.prepare_inputs_for_generation
     if getattr(prepare, "_oida_moss_compat", False):
         return
+    parameters = inspect.signature(prepare).parameters
+    legacy_cache = "past_key_values" in parameters and "cache" not in parameters
 
     @wraps(prepare)
     def compatible_prepare(self, input_ids, *args, **kwargs):
+        # Transformers 5 passes cache=, which legacy MOSS silently drops in **kwargs.
+        # After prefill each step receives just one token and needs that history.
+        if legacy_cache and not args and kwargs.get("past_key_values") is None and "cache" in kwargs:
+            kwargs["past_key_values"] = kwargs.pop("cache")
         model_inputs = prepare(self, input_ids, *args, **kwargs)
         audio_input_mask = kwargs.get("audio_input_mask")
         if (

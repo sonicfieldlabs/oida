@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 
 from oida.akouo_skills import akouo_manifest
@@ -253,6 +253,39 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
             "active": active.to_dict() if active else None,
             "available": covenant_store.list(),
             "default": "no covenant — sovereignty is opted into, never imposed",
+        }
+
+    @router.get("/policy/external-file-memory")
+    def external_file_memory(request: Request, audio_ms: int = Query(ge=1, le=60000)):
+        """Admit only the policy side of a host's remembered external file pass.
+
+        No source, account, model selector or credential crosses this boundary.
+        A remote listener may retain the input and cannot implement local redaction.
+        """
+        ctx.require_local_admin(request)
+        checker = covenant_store.engine()
+        if background.config.incognito or covenant_store.active_name() and not checker:
+            raise HTTPException(423, "External listening memory is unavailable")
+        ref = None
+        if checker:
+            limit = checker.max_window_seconds()
+            if (
+                checker.refuse_source("file")
+                or checker.refuse_quiet_hours()
+                or checker.refuse_missing_consent()
+                or (limit is not None and audio_ms > limit * 1000)
+                or any(
+                    rule["verb"] in {"do_not_retain", "do_not_reveal", "ignore", "coarsen"}
+                    for rule in checker.covenant.rules
+                )
+            ):
+                raise HTTPException(423, "Active covenant withholds external listening memory")
+            ref = {"id": checker.covenant.id, "sha256": checker.covenant.sha256}
+        return {
+            "contract": "oida/external-file-memory/v1",
+            "audio_ms": audio_ms,
+            "allowed": True,
+            "covenant": ref,
         }
 
     @router.get("/covenant/{name}")

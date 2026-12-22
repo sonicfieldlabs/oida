@@ -5,6 +5,15 @@ limit is 45 seconds. Higher concurrency, simultaneous Instruct/Thinking residenc
 different checkpoints and devices need separate runtime qualification.
 The repository publishes no machine-specific latency or memory guarantee.
 
+On the embedded Transformers path, MOSS receives the audio on the first
+generation step. Later steps receive the last token and the accumulated
+attention cache. Oída maps the Transformers `cache` argument to
+`past_key_values` for MOSS versions that still declare the older name. A
+missing cache can leave the decoder repeating a token after a successful
+audio load. Check an independently known utterance and the recorded stop
+reason when qualifying a runtime update. A completed pass alone cannot
+establish transcript accuracy.
+
 Profile in an isolated environment with Oída's pinned `moss` dependencies and
 operator-supplied MOSS source and checkpoints. The tool does not download weights
 or alter an active daemon. Check decoder compatibility before loading models.

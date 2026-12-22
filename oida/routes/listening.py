@@ -702,9 +702,11 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                     privacy_mode=privacy_mode,
                     covenant_engine=covenant_engine,
                     source_type=source_type,
-                    allow_external_source=bool(
-                        getattr(req, "allow_external_audio", False)
-                    ),
+                    allow_external_source=req.allow_external_audio,
+                    allow_external_speech=req.allow_external_speech,
+                    allow_external_text=req.allow_external_text,
+                    allow_external_memory=req.allow_external_memory,
+                    includes_memory=bool(req.context_refs),
                     deadline=dispatch_deadline(passes),
                     focus=focus,
                     limits=pass_limits(req),
@@ -1656,6 +1658,11 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
             with engine.request_policy(
                 privacy_mode=privacy_mode,
                 covenant_engine=covenant_engine,
+                allow_external_source=req.allow_external_audio,
+                allow_external_speech=req.allow_external_speech,
+                allow_external_text=req.allow_external_text,
+                allow_external_memory=req.allow_external_memory,
+                includes_memory=True,
                 covenant_block=(
                     source_event.get("covenant")
                     if isinstance(source_event.get("covenant"), dict)
