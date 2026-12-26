@@ -726,6 +726,21 @@ def create_app(
                         "detail": "oida refused a stale or mismatched workspace binding"
                     },
                 )
+        # Multipart uploads may spool to disk before a route gets control.
+        # Reject unscreened capture and direct model paths at admission.
+        if request.method == "POST" and request.url.path.rstrip("/") in {
+            "/upload", "/remote/listen", "/live/start", "/live/ingest", "/live/capture",
+            "/transcribe", "/speech", "/caption", "/music", "/events", "/bioacoustics",
+            "/moss-analysis", "/native/system-audio/analyze", "/akouo/listen",
+            "/gateway/harness", "/listen-event/rerun", "/report", "/qa", "/think",
+            "/generation/relisten", "/background/capture", "/background/capture-request",
+            "/inputs/start", "/inputs/system-output/start",
+        }:
+            checker = covenant_store.engine()
+            if checker and checker.speech_privacy_rule():
+                return JSONResponse(status_code=423, content={
+                    "detail": "Active speech screening requires the local listening gateway"
+                })
         return await call_next(request)
 
     @app.get("/owner/identity")
@@ -1633,7 +1648,7 @@ def create_app(
 
     def source_preflight(source_type, seconds, preset_id, remember):
         if preset_id is not None:
-            route_preset(preset_id)
+            route_preset("basic" if preset_id in {"auto", "auto-speech"} else preset_id)
         checker = covenant_store.engine()
         if checker is None:
             return
@@ -1646,13 +1661,19 @@ def create_app(
         if remember and checker.forbids_retention("memory"):
             raise HTTPException(423, "source remembering withheld by active covenant")
 
+    def unscreened_audio_preflight(source_type, seconds, preset_id, remember):
+        source_preflight(source_type, seconds, preset_id, remember)
+        checker = covenant_store.engine()
+        if checker and checker.speech_privacy_rule():
+            raise HTTPException(423, "Use the screened local listening gateway")
+
     from oida.routes.analysis import build_router as analysis_router
-    app.include_router(analysis_router(specialists, operations, covenant_store, source_preflight, broadcaster, state=app.state))
+    app.include_router(analysis_router(specialists, operations, covenant_store, unscreened_audio_preflight, broadcaster, state=app.state))
 
     from oida.transposition import transposition_router
 
     def transposition_preflight(source_type, seconds, preset_id, remember):
-        source_preflight(source_type, seconds, preset_id, remember)
+        unscreened_audio_preflight(source_type, seconds, preset_id, remember)
         checker = covenant_store.engine()
         if checker is not None and checker.forbids_retention("raw-audio"):
             raise HTTPException(
@@ -1670,7 +1691,7 @@ def create_app(
     native_routes, native_listen = native_router(
         operations,
         owner_journal,
-        source_preflight,
+        unscreened_audio_preflight,
         transposition_preflight,
         lambda: background.config.incognito,
         lambda: apply_current_conversation_covenant({}).get("covenant", {}),
@@ -1743,7 +1764,7 @@ def create_app(
             lambda payload: gateway_listen_endpoint(
                 GatewayListenRequest.model_validate(payload)
             ),
-            source_preflight,
+            unscreened_audio_preflight,
             shutdown_callbacks=source_shutdown_callbacks,
             journal=owner_journal,
             operations=operations,

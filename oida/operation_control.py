@@ -161,6 +161,9 @@ class Operations:
                 result = callback()
                 checkpoint(seal=True)
             links = {k: result[k] for k in ('akousma_id', 'source_sha256', 'output_sha256', 'derivation_ref') if result.get(k)}
+            if result.get("refusal_category") in {"detector_unavailable", "withhold_speech_privacy"}:
+                links["refusal_category"] = result["refusal_category"]
+                links["covenant_rules"] = result["route_outcome"]["covenant"]["rules_applied"]
             event = result.get('listening_event') or {}
             if event.get('id'):
                 links['event_id'] = event['id']

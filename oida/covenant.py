@@ -12,7 +12,9 @@ was withheld are all on the record.
 ``CovenantEngine`` applies rules at four gates:
 
 - **input** — refuse sources (``do not listen``), honor ``quiet hours``,
-  cap ``max window`` — before any perception runs;
+  cap ``max window`` and optionally ``require speech-free audio`` before listening.
+  The latter requires local voice activity detection (speech-privacy extra)
+  and refuses the entire input if detection is unavailable or positive;
 - **content** — release ignored classes (``ignore: speech``, ``ignore:
   music``) after triage: their perception passes are never run, and any
   trace of them in the report is dropped, counted, and attributed;
@@ -94,6 +96,8 @@ _VERB_ALIASES: list[tuple[str, str]] = [
     ("max window", "max_window"),
     ("ventana maxima", "max_window"),
     ("ventana máxima", "max_window"),
+    ("require speech-free audio", "require_speech_free_audio"),
+    ("requiere audio sin habla", "require_speech_free_audio"),
     ("require consent", "require_consent"),
     ("requiere consentimiento", "require_consent"),
 ]
@@ -203,7 +207,10 @@ def _parse_rule(line: str) -> dict[str, Any] | None:
         return None
     verb, rest = matched
     rule: dict[str, Any] = {"verb": verb, "text": line}
-    if verb == "do_not_listen":
+    if verb == "require_speech_free_audio":
+        if rest:
+            return None
+    elif verb == "do_not_listen":
         subjects = [_SOURCE_ALIASES.get(s) for s in _split_subjects(rest)]
         subjects = [s for s in subjects if s]
         if not subjects:
@@ -378,6 +385,10 @@ class CovenantEngine:
             return str(rule["text"])
         return None
 
+    def speech_privacy_rule(self) -> str | None:
+        rules = self.covenant.rules_for("require_speech_free_audio")
+        return rules[0]["text"] if rules else None
+
     def forbids_speech(self) -> bool:
         """True when speech routes or speech disclosures are barred by this covenant."""
         aspects = self._withheld_aspects()
@@ -486,7 +497,7 @@ class CovenantEngine:
         return out
 
     def _ignored_classes(self) -> list[str]:
-        out: list[str] = []
+        out = ["speech"] if self.speech_privacy_rule() else []
         for rule in self.covenant.rules_for("ignore"):
             out.extend(rule.get("subjects", []))
         return out

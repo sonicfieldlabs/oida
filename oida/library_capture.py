@@ -45,10 +45,13 @@ def retain_capture(
         try:
             with path.open("rb") as src, temporary.open("xb") as dst:
                 shutil.copyfileobj(src, dst, 1024 * 1024)
+            sha = hashlib.sha256(temporary.read_bytes()).hexdigest()
+            expected = (file_window or {}).get("window_sha256")
+            if expected and sha != expected:
+                return {"status": "unavailable", "reason": "The measured file window changed"}
             os.replace(temporary, target)
         finally:
             temporary.unlink(missing_ok=True)
-        sha = hashlib.sha256(target.read_bytes()).hexdigest()
         metadata = {
             "contract": "oida/library-capture/v1",
             "record_id": record_id,

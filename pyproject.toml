@@ -59,6 +59,7 @@ akouo-contract = { path = "vendor/akouo_contract-0.13.2-py3-none-any.whl" }
 akousmata = { path = "vendor/akousmata-0.10.7-py3-none-any.whl" }
 
 [project.optional-dependencies]
+speech-privacy = ["webrtcvad-wheels>=2.0.14,<3"]
 moss = [
     "fsspec>=2026.6.0",
   "accelerate>=1.15.0",

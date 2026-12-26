@@ -273,6 +273,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                 checker.refuse_source("file")
                 or checker.refuse_quiet_hours()
                 or checker.refuse_missing_consent()
+                or checker.speech_privacy_rule()
                 or (limit is not None and audio_ms > limit * 1000)
                 or any(
                     rule["verb"] in {"do_not_retain", "do_not_reveal", "ignore", "coarsen"}

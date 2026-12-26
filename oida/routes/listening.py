@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import jsonschema
@@ -50,6 +52,7 @@ from oida.routes.models import (
     ListenEventRequest,
     ListenEventRerunRequest,
 )
+from oida.speech_privacy import SpeechRefusal, screen
 
 
 def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
@@ -422,11 +425,88 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
             legacy_policy="Existing model settings preserved; catalog availability is not deployment validation",
         )
 
+    def speech_policy(req):
+        try:
+            checker = covenant_store.engine(override_name=req.covenant)
+        except FileNotFoundError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if req.covenant:
+            active = covenant_store.engine()
+            if active and active.speech_privacy_rule() and active.covenant != checker.covenant:
+                raise HTTPException(423, "Cannot override active speech screening")
+        if not checker or not checker.speech_privacy_rule():
+            return None
+        # Existing source gates still precede even local speech detection.
+        if (
+            checker.refuse_source(req.source_type)
+            or checker.refuse_quiet_hours()
+            or checker.refuse_missing_consent(consent_granted=req.consent_granted)
+        ):
+            raise HTTPException(423, "Source withheld before speech screening")
+        return checker
+
+    def speech_refusal(req, checker, category):
+        checkpoint(seal=True)
+        result = decision_first_refusal(
+            perception_path="oida_owned",
+            source_type=_audio_source_type(req.source_type),
+            refusal=checker.speech_privacy_rule(),
+            refusal_category=category,
+            covenant_engine=checker,
+            remember=bool(getattr(req, "remember", False))
+            and req.privacy_mode != "incognito"
+            and not getattr(req, "ephemeral_delivery", False)
+            and not background.config.incognito,
+        )
+        if record_id := result["route_outcome"]["memory"]["akousma_id"]:
+            owner_journal.record_reference(record_id, record=result["decision_record"])
+            result["akousma_id"] = record_id
+        broadcaster.publish("listen_decided", {"route_outcome": result["route_outcome"]})
+        return result
+
+    def screened_listen(req, listen):
+        checker = speech_policy(req)
+        if checker is None:
+            return listen(req)
+        # An owner path can change. Screen one bounded in-memory snapshot and
+        # materialize only cleared bytes, including for aperture preparation.
+        try:
+            path = _require_existing_path(req.path)
+            with path.open("rb") as source:
+                raw = source.read(64 * 1024**2 + 1)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, "Cannot open the requested audio input") from exc
+        if len(raw) > 64 * 1024**2:
+            return speech_refusal(req, checker, "detector_unavailable")
+        digest = hashlib.sha256(raw).hexdigest()
+        if req.expected_source_sha256 and req.expected_source_sha256 != digest:
+            raise HTTPException(409, "Retained excerpt content changed")
+        try:
+            screen(raw)
+        except SpeechRefusal as exc:
+            return speech_refusal(req, checker, exc.category)
+        checkpoint()
+        with TemporaryDirectory(prefix="screened-", dir=config.data_dir) as folder:
+            frozen = Path(folder) / "input.wav"
+            frozen.write_bytes(raw)
+            bound = req.model_copy(
+                update={
+                    "path": str(frozen),
+                    "expected_source_sha256": digest,
+                    "source_label": req.source_label or path.name,
+                    "raw_audio_policy": "not_stored"
+                    if req.raw_audio_policy == "not_stored"
+                    else "temp",
+                }
+            )
+            bound._speech_screening = checker.covenant.sha256
+            return listen(bound)
+
     @router.post("/listen-event")
     def listen_event_endpoint(req: ListenEventRequest) -> dict[str, object]:
         if req.aperture is not None:
             raise HTTPException(400, "Use the gateway for portable aperture requests")
-        return execute_listen_event(req)
+        return screened_listen(req, execute_listen_event)
 
     def execute_listen_event(
         req: ListenEventRequest, *, file_window=None, native_analysis=None, original_answers=None
@@ -519,6 +599,11 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                         status_code=423,
                         detail=f"withheld under covenant {covenant_engine.covenant.id}: {refusal}",
                     )
+                if (
+                    covenant_engine.speech_privacy_rule()
+                    and req._speech_screening != covenant_engine.covenant.sha256
+                ):
+                    raise HTTPException(423, "Speech screening policy changed before listening")
                 max_window = covenant_engine.max_window_seconds()
                 if max_window is not None:
                     info = audio_info(path)
@@ -584,6 +669,10 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                     audio_settings,
                     allow_speech=allow_speech_for_decision,
                 )
+            if covenant_engine and covenant_engine.speech_privacy_rule():
+                if audio_route and audio_route.get("kind") == "speech":
+                    return speech_refusal(req, covenant_engine, "withhold_speech_privacy")
+                covenant_rules_applied.append(covenant_engine.speech_privacy_rule())
             if covenant_engine is not None and audio_route is not None:
                 audio_route, audio_route_withheld = covenant_engine.redact_audio_route(
                     audio_route
@@ -951,7 +1040,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
             return ctx.native_listen(native_request)
         return operations.run(
             req.operation_id,
-            timed(lambda: gateway_listen_impl(req)),
+            timed(lambda: screened_listen(req, gateway_listen_impl)),
             deadline_at=checked_deadline(req.deadline_at),
         )
 
@@ -985,6 +1074,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                 ):
                     raise HTTPException(409, "Retained excerpt content changed")
             ctx.source_preflight("file", req.seconds, req.route_preset, req.remember)
+            checker = speech_policy(req)
             path = _require_existing_path(req.path)
             try:
                 with audio_window(
@@ -992,6 +1082,8 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                     start_seconds=req.start_seconds,
                     seconds=req.seconds,
                     temp_dir=config.data_dir / "source-capture-temp",
+                    wav_subtype=req.wav_subtype,
+                    screen=screen if checker else None,
                 ) as (window, metadata):
                     if (
                         req.expected_source_sha256
@@ -1002,6 +1094,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                         {
                             **req.model_dump(
                                 exclude={
+                                    "wav_subtype",
                                     "start_seconds",
                                     "seconds",
                                     "expected_source_sha256",
@@ -1017,11 +1110,15 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                             "capture_trigger": "manual-file-window",
                         }
                     )
+                    if checker:
+                        request._speech_screening = checker.covenant.sha256
                     if req.library_parent_sound_id:
                         # Preserve the caller's sound reference alongside the independently
                         # measured bytes even when no extra Library copy is retained.
                         metadata = {**metadata, "declared_parent_sound_id": req.library_parent_sound_id}
                     return gateway_listen_impl(request, file_window=metadata)
+            except SpeechRefusal as exc:
+                return speech_refusal(req, checker, exc.category)
             except (ValueError, RuntimeError) as exc:
                 raise HTTPException(400, str(exc)) from exc
 
@@ -1183,6 +1280,8 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                 if req.response_mode == "full"
                 else {},
             }
+        if result.get("outcome") == "refused":
+            return result
         event = result["listening_event"]
         trace = None
         remembered: dict[str, Any] | None = None

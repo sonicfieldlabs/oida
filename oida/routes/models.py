@@ -5,13 +5,15 @@ from __future__ import annotations
 from typing import Any, Literal
 
 try:
-    from pydantic import BaseModel, ConfigDict, Field, model_validator
+    from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 except ModuleNotFoundError:  # pragma: no cover - exercised only without deps
     BaseModel = object  # type: ignore[assignment,misc]
     ConfigDict = dict  # type: ignore[assignment,misc]
 
     def Field(default=None, **_):  # type: ignore[no-redef]
         return default
+
+    PrivateAttr = Field
 
     def model_validator(**_):  # type: ignore[no-redef]
         return lambda function: function
@@ -126,6 +128,8 @@ class ReportRequest(PathRequest):
 
 
 class ListenEventRequest(PathRequest):
+    # Set only by the local pre-storage gate. Never accepted from a client.
+    _speech_screening: str | None = PrivateAttr(default=None)
     aperture: Aperture | None = None
     specialist_tasks: list[
         ListeningTask
@@ -236,6 +240,7 @@ class GatewayListenRequest(ListenEventRequest):
 
 
 class GatewayWindowRequest(GatewayListenRequest):
+    wav_subtype: Literal["FLOAT", "PCM_16"] = "FLOAT"
     start_seconds: float = Field(default=0.0, ge=0, le=86400)
     seconds: float = Field(default=10.0, gt=0, le=60)
 
