@@ -25,7 +25,7 @@ class Judge(BaseModel):
     source_type: Literal["generated", "file"] = "file"
     operation_id: str | None = Field(None, pattern=r"^[a-zA-Z0-9_-]{1,80}$")
     model_id: str | None = Field(None, max_length=120)
-    consent_granted: bool = False
+    consent_granted: bool = Field(default=False, strict=True)
 
 
 class Aesthetics(Judge):
@@ -104,7 +104,7 @@ def build_router(
     router = APIRouter(dependencies=[Depends(api.same_origin)])
 
     def guard(source, seconds, retain=False, consent=False, speech=False):
-        preflight(source, seconds, None, retain)
+        preflight(source, seconds, None, retain, consent)
         checker = covenant_store.engine()
         if checker and (
             checker.refuse_missing_consent(consent_granted=consent)

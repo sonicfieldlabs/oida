@@ -5,12 +5,32 @@ import unittest
 
 import numpy as np
 
-from oida.dsp import AudioData, analyze_audio
+from oida.dsp import AudioData, analyze_audio, analyze_onsets
 from oida.reporting import corroborate_events
 from oida.reportschema import Event
 
 
 class DspTests(unittest.TestCase):
+    def test_quantized_tone_does_not_establish_a_pulse(self) -> None:
+        for rate in (16000, 44100, 48000, 96000):
+            t = np.arange(rate * 3) / rate
+            for frequency in (392, 530, 2134.7):
+                tone = np.rint(10 * np.sin(2 * np.pi * frequency * t)) / 32768
+                result = analyze_onsets(AudioData(tone[:, None], rate, 1, 3))
+                self.assertEqual(result["onsetTimes"], [], (rate, frequency))
+                self.assertIsNone(result["bpmCandidate"])
+
+    def test_quiet_right_and_opposite_polarity_attacks_survive(self) -> None:
+        rate = 48000
+        t = np.arange(rate * 3) / rate
+        sustained = 0.7 * np.sin(2 * np.pi * 440 * t)
+        pulse = np.zeros_like(t)
+        pulse[rate] = pulse[2 * rate] = 2 / 32768
+        for left in (sustained, -pulse):
+            stereo = np.column_stack((left, pulse))
+            result = analyze_onsets(AudioData(stereo, rate, 2, 3))
+            np.testing.assert_allclose(result["onsetTimes"], [1, 2], atol=0.012)
+
     def test_full_scale_sine_matches_reference_levels(self) -> None:
         sample_rate = 48_000
         duration_s = 3

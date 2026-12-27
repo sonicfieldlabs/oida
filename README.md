@@ -10,6 +10,16 @@ enter Oída, become an inspectable listening event, enter Akousmata as memory, a
 without erasing the earlier account. When separately enabled, GERM can receive an explicit sound,
 prompt, or lineage handoff for cultivation.
 
+### Local development builds
+
+The [macOS floating listener](apps/macos/README.md) and the two [VST3 inserts](plugins/vst3/README.md)
+use the same owner. DAW listening is opt-in. Start with Signal for a model-free
+check, or load an installed Instruct checkpoint for General. A question is optional.
+The [standalone agent adapters](docs/agent-listening.md) require separate
+qualification and one-time permission. The [listening study](docs/listening-study.md)
+describes the synthetic controls and the limits of the evidence. These changes
+are under local evaluation and have no published release designation.
+
 ### Current capabilities
 
 - **Accountable signal & model listening:** deterministic DSP analysis (model-free), optional local
@@ -160,7 +170,7 @@ name **oída**.
   conversation, generation, and bridge routes. `GET /api` lists everything.
 - Engine profiles: **`mac-mps`** (default; MOSS-Audio-4B on Apple Silicon,
   background prewarm, hot-swappable Instruct/Thinking), **`cuda-server`**
-  (SGLang endpoint), and **`stub`** (no model; DSP still listens). Long audio
+  (loopback SGLang endpoint), and **`stub`** (no model; DSP still listens). Long audio
   is chunked at 45 s per mac-mps pass with overlap dedupe and a
   decode-degeneracy guard that discards token-soup output.
 - Deterministic **signal listener**: DSP-only classification (silence /
@@ -516,7 +526,10 @@ Settings → Listening; provider setup, six-role assignment, prompt profiles,
 RAM warnings, and data-sharing permissions live in Reasoning. See
 [Reasoning providers and boundaries](docs/reasoning-providers.md).
 
-For CUDA, start the official MOSS-Audio SGLang fork separately:
+For CUDA, start the official MOSS-Audio SGLang fork on the same trusted
+machine as Oída. This profile sends the absolute file path and the listening
+instructions to that local process. Only loopback endpoints are accepted.
+Keep both processes and the approved audio together when using a GPU VM.
 
 ```bash
 export OIDA_SGLANG_BASE_URL=http://127.0.0.1:30000
@@ -544,6 +557,14 @@ and uploads live in `~/Documents/oida/audio` (`OIDA_AUDIO_DIR`). Uploads are
 capped at 1 GiB and normalized through ffmpeg. `/raw-audio/status` and
 `/raw-audio/wipe` inspect and delete raw upload/live-buffer audio, including
 pre-data-dir recordings in the checkout's `uploads/` via `include_legacy`.
+
+When a covenant requires consent, send `consent_granted: true` with each
+authorized JSON request. Multipart requests to `/upload`, `/live/ingest`
+and `/remote/listen` use the form field `consent_granted=true`. A grant
+applies only to the requested action. Limits use measured audio duration
+and include Auto route selection. Direct endpoints that return raw model
+text refuse requests when the covenant requires filtering. Use
+`/gateway/listen` for a structured, redacted account.
 
 Public radio audio is temporary: it is deleted after listening. The one exception is
 opt-in and scoped. A station configured with `research_sample` retention and an

@@ -46,6 +46,7 @@ LEASE_SWEEP_SECONDS = 5.0
 
 
 class AcquisitionRequest(BaseModel):
+    consent_granted: bool = False
     audio_model: AudioModel | None = None
     allow_external_audio: bool = Field(default=False, strict=True)
     allow_external_speech: bool = Field(default=False, strict=True)
@@ -98,6 +99,7 @@ class LeaseListenRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
     acquisition_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,80}$")
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    consent_granted: bool = False
     audio_model: AudioModel | None = None
     allow_external_audio: bool = Field(default=False, strict=True)
     allow_external_speech: bool = Field(default=False, strict=True)
@@ -154,7 +156,7 @@ def source_router(
 
     @router.post("/sources/capture/register")
     def register_source(body: Registration):
-        preflight("external_stream", body.max_seconds, None, False)
+        preflight("external_stream", body.max_seconds, None, False, body.consent == "granted")
         try:
             return registry.register(body)
         except ValueError as exc:
@@ -387,7 +389,7 @@ def source_router(
                         else {}
                     ),
                 )
-            preflight(source.source_type, req.seconds, req.route_preset, req.remember)
+            preflight(source.source_type, req.seconds, req.route_preset, req.remember, req.consent_granted)
             if scheduled and time.time() >= deadline:
                 scheduler.terminal_queued(
                     req.acquisition_id, "expired", "deadline elapsed before acquisition"
@@ -473,7 +475,7 @@ def source_router(
                     ):
                         raise CaptureInterrupted("Capture registration revoked")
                     preflight(
-                        source.source_type, req.seconds, req.route_preset, req.remember
+                        source.source_type, req.seconds, req.route_preset, req.remember, req.consent_granted
                     )
 
                 control = Control(
@@ -496,6 +498,7 @@ def source_router(
                             path=str(path),
                             source_type=source.source_type,
                             source_label=source.id,
+                            consent_granted=req.consent_granted,
                             raw_audio_policy="temp",
                             remember=req.remember,
                             retain_library_audio=req.retain_library_audio,
@@ -785,7 +788,7 @@ def source_router(
                         else {}
                     ),
                 )
-            preflight(source.source_type, seconds, req.route_preset, req.remember)
+            preflight(source.source_type, seconds, req.route_preset, req.remember, req.consent_granted)
             item, cancel = receipts.begin(req.acquisition_id, source.id)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
@@ -835,7 +838,7 @@ def source_router(
                 event=cancel,
                 lock=receipts.lock,
                 recheck=lambda: preflight(
-                    source.source_type, seconds, req.route_preset, req.remember
+                    source.source_type, seconds, req.route_preset, req.remember, req.consent_granted
                 ),
                 on_seal=seal,
                 identifier=req.acquisition_id,
@@ -855,6 +858,7 @@ def source_router(
                         path=str(working),
                         source_type=source.source_type,
                         source_label=source.id,
+                        consent_granted=req.consent_granted,
                         raw_audio_policy="temp",
                         remember=req.remember,
                         retain_library_audio=False,
@@ -997,7 +1001,7 @@ def source_router(
                         else {}
                     ),
                 )
-            preflight(source.source_type, req.seconds, req.route_preset, req.remember)
+            preflight(source.source_type, req.seconds, req.route_preset, req.remember, req.consent_granted)
             return scheduler.submit(source_id, req)
         except QueueFull as exc:
             raise HTTPException(429, str(exc)) from exc
@@ -1006,12 +1010,12 @@ def source_router(
 
     def execute_observation(req: ObservationRequest):
         try:
-            preflight("external_stream", None, None, req.remember)
+            preflight("external_stream", None, None, req.remember, req.consent == "granted")
             result = receive_observation(
                 req,
                 masa_module,
                 before_commit=lambda: preflight(
-                    "external_stream", None, None, req.remember
+                    "external_stream", None, None, req.remember, req.consent == "granted"
                 ),
             )
             if result.get("akousma_id"):
@@ -1039,7 +1043,10 @@ def source_router(
         from oida.cosmo_subscription import request_from_feed
 
         try:
-            preflight("external_stream", None, None, body.get("remember", False))
+            consent = body.pop("consent_granted", False)
+            if not isinstance(consent, bool):
+                raise HTTPException(422, "consent_granted must be a boolean")
+            preflight("external_stream", None, None, body.get("remember", False), consent)
             return operations.run(
                 body.get("operation_id"),
                 lambda: execute_observation(request_from_feed(body)),

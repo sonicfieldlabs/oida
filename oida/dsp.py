@@ -4,6 +4,8 @@ import copy
 import hashlib
 import math
 import wave
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -20,6 +22,8 @@ SPECTROGRAM_FREQUENCY_BINS = 64
 ONSET_WINDOW = 1024
 ONSET_HOP = 512
 ONSET_MIN_SEPARATION_SECONDS = 0.05
+# Reject spectral jitter relative to the current frame, independent of gain.
+ONSET_MIN_RELATIVE_RISE = 0.04
 CLIP_THRESHOLD = 0.999
 
 
@@ -138,44 +142,61 @@ def _samplerate_hint(path: Path) -> int:
         return 48_000
 
 
-_INSPECT_CACHE: dict[str, tuple[tuple[int, int], dict[str, object]]] = {}
+_INSPECT_CACHE: ContextVar[dict | None] = ContextVar("oida_inspection", default=None)
 _INSPECT_CACHE_MAX = 8
 
 
+@contextmanager
+def inspection_scope():
+    """Reuse measurements inside one listen. Never cache a private path across requests."""
+    cache = {}
+    token = _INSPECT_CACHE.set(cache)
+    try:
+        yield
+    finally:
+        cache.clear()
+        _INSPECT_CACHE.reset(token)
+
+
 def inspect_path(path: str | Path) -> dict[str, object]:
-    """Full-decode DSP inspection, memoized on (path, mtime_ns, size).
+    """Full-decode DSP inspection, memoized only for this operation.
 
     One /listen-event otherwise decodes, analyzes, and sha256-hashes the same
     file two or three times (segment contract, report, live capture).
     """
+    cache = _INSPECT_CACHE.get()
+    if cache is None:
+        return _inspect_path_uncached(path)
     resolved = Path(path).expanduser().resolve()
     try:
         stat = resolved.stat()
-        stamp = (stat.st_mtime_ns, stat.st_size)
+        stamp = (stat.st_dev, stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size)
     except OSError:
         return _inspect_path_uncached(path)
     key = str(resolved)
-    cached = _INSPECT_CACHE.get(key)
+    cached = cache.get(key)
     if cached and cached[0] == stamp:
         return copy.deepcopy(cached[1])
     result = _inspect_path_uncached(path)
-    if len(_INSPECT_CACHE) >= _INSPECT_CACHE_MAX:
-        _INSPECT_CACHE.pop(next(iter(_INSPECT_CACHE)))
-    _INSPECT_CACHE[key] = (stamp, copy.deepcopy(result))
+    if len(cache) >= _INSPECT_CACHE_MAX:
+        cache.pop(next(iter(cache)), None)
+    cache[key] = (stamp, copy.deepcopy(result))
     return result
 
 
 def _inspect_path_uncached(path: str | Path) -> dict[str, object]:
     info = audio_info(path)
     audio = load_audio(path, max_seconds=HEAVY_ANALYSIS_MAX_SECONDS)
-    features = analyze_audio(audio)
+    features = asdict(analyze_audio(audio))
+    if info and audio.samples.size and info["durationSeconds"] == features["analyzedSeconds"]:
+        features["digitalSilence"] = not bool(np.any(audio.samples))
     return {
         "path": str(Path(path).expanduser().resolve()),
         "durationSeconds": info["durationSeconds"] if info else audio.duration_s,
         "sampleRate": info["sampleRate"] if info else audio.sample_rate,
         "channelCount": info["channelCount"] if info else audio.channels,
         "sha256": sha256_file(path),
-        "features": clean_dict(asdict(features)),
+        "features": clean_dict(features),
     }
 
 
@@ -439,12 +460,12 @@ def analyze_loudness(audio: AudioData, analyzed_length: int) -> dict[str, float 
 
 def analyze_onsets(audio: AudioData) -> dict[str, object]:
     empty: dict[str, object] = {"onsetCount": None, "onsetDensityPerSec": None, "onsetTimes": None, "bpmCandidate": None}
-    channel = audio.samples[:, 0]
-    segment_length = min(channel.shape[0], int(ONSET_SEGMENT_MAX_SECONDS * audio.sample_rate))
+    samples = audio.samples
+    segment_length = min(samples.shape[0], int(ONSET_SEGMENT_MAX_SECONDS * audio.sample_rate))
     if segment_length < ONSET_WINDOW * 4:
         return empty
-    segment_start = max(0, (channel.shape[0] - segment_length) // 2)
-    segment = channel[segment_start : segment_start + segment_length]
+    segment_start = max(0, (samples.shape[0] - segment_length) // 2)
+    segment = samples[segment_start : segment_start + segment_length].T
     frame_count = ((segment_length - ONSET_WINDOW) // ONSET_HOP) + 1
     if frame_count < 8:
         return empty
@@ -454,11 +475,19 @@ def analyze_onsets(audio: AudioData) -> dict[str, object]:
     flux = np.zeros(frame_count, dtype=np.float64)
     for frame_index in range(frame_count):
         start = frame_index * ONSET_HOP
-        frame = segment[start : start + ONSET_WINDOW] * window
+        frame = segment[:, start : start + ONSET_WINDOW] * window
         magnitudes = np.abs(np.fft.rfft(frame))
         if previous_magnitudes is not None:
-            rises = magnitudes - previous_magnitudes
-            flux[frame_index] = float(np.sum(rises[rises > 0]))
+            # A steady quantized tone can have tiny, periodic bin changes.
+            # Comparing only against the recording's flux variance turns
+            # those into beats. Gate each channel separately so a quiet
+            # right-channel attack survives even beside a loud steady left.
+            rises = np.maximum(magnitudes - previous_magnitudes, 0.0)
+            changed = np.sum(rises * rises, axis=1) > (
+                ONSET_MIN_RELATIVE_RISE ** 2 * np.sum(magnitudes * magnitudes, axis=1)
+            )
+            if changed.any():
+                flux[frame_index] = float(np.max(np.sum(rises[changed], axis=1)))
         previous_magnitudes = magnitudes
 
     flux_mean = float(np.mean(flux[1:]))

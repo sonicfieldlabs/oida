@@ -11,6 +11,7 @@ from typing import Any
 
 from oida.config import REPO_ROOT, data_dir
 from oida.storage import write_json_atomic
+from oida.workspace_compat import _compat_env
 
 TARGETS = ("hermes", "codex", "claude", "openclaw", "opencode", "pi")
 
@@ -27,6 +28,11 @@ RUNTIME_ENV_KEYS = (
 
 def runtime_environment() -> dict[str, str]:
     environment = {key: os.environ[key] for key in RUNTIME_ENV_KEYS if key in os.environ}
+    for suffix in ("ID", "GENERATION", "BINDING"):
+        canonical = "KHIPU_WORKSPACE_" + suffix
+        value = _compat_env(canonical, "TELAR_WORKSPACE_" + suffix, "LISTENINGSTACK_WORKSPACE_" + suffix)
+        if value:
+            environment[canonical] = value
     environment.setdefault("OIDA_DATA_DIR", str(data_dir()))
     environment.update(OIDA_MCP_ENSURE_DAEMON="1", OIDA_MOSS_PREWARM="0")
     return environment

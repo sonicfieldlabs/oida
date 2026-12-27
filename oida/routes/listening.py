@@ -2,32 +2,40 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from pathlib import Path
-from typing import Any
+from tempfile import TemporaryDirectory
+from typing import Any, Literal
 
 import jsonschema
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 
 from akousma.resource_admission import admission_status
-from harness.akouo.command import build_harness_output
+from harness.akouo.command import build_harness_output, local_claims
 from harness.akouo.loader import AkouoLoader
 from harness.akouo.routing import available_harness_controls
+from harness.types import LISTENING_MODES
+from oida.retention import may_retain
 from oida.akouo_skills import akouo_manifest, route_preset
 from oida.config import REPO_ROOT, uploads_dir
 from oida.contracts import audio_segment_from_path, source_for_path
-from oida.dsp import audio_info
+from oida.dsp import audio_info, inspection_scope
 from oida.engine_base import EngineUnavailable
 from oida.gateway import GATEWAY_CONTRACT, decision_first_refusal, harness_host_perception
 from oida.listening import listening_event_dict
 from oida.memory import earworm_context_for_event
 from oida.operation_control import checkpoint
+from oida.reasoning.audio_router import report_roles
 from oida.reasoning.audio_selection import (
     resolve as resolve_audio_model,
     selector as audio_selector,
+    selected_audio_model,
     use_audio_model,
 )
+from oida.reasoning.contracts import ModelRole
+from oida.reasoning.model_catalog import find_model_spec
 from oida.route_comparison import compare_route_events
 from oida.routes.helpers import (
     _audio_source_type,
@@ -36,13 +44,14 @@ from oida.routes.helpers import (
     _privacy_mode,
     _raw_audio_policy,
     _require_existing_path,
+    _rerun_path,
     _rerun_segment,
     _validated_location,
     cleanup_failed_upload,
     dispatch_deadline,
     pass_limits,
-    save_upload,
 )
+from oida.routes.listening_plan import attach_plan_receipt, plan_for_report, validate_skills
 from oida.routes.models import (
     GatewayHarnessRequest,
     GatewayListenRequest,
@@ -50,6 +59,16 @@ from oida.routes.models import (
     ListenEventRequest,
     ListenEventRerunRequest,
 )
+from oida.speech_privacy import SpeechRefusal, screen
+from oida.routes.perception_policy import (
+    check_window, dispatch_guard, measured_seconds, require_current, save_admitted_upload, stream_duration,
+)
+
+
+def _listening_source(req):
+    if req.source_type == "daw_bus" and getattr(req, "_daw_authorized", False):
+        return "daw_bus"
+    return _audio_source_type(req.source_type)
 
 
 def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
@@ -75,6 +94,12 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
     reasoning_budget = ctx.reasoning_budget
     reasoning_settings = ctx.reasoning_settings
     remember_event = ctx.remember_event
+
+    def retain(mode, checker=None):
+        return may_retain(mode, checker, incognito=background.config.incognito) and may_retain(
+            mode, covenant_store.engine()
+        )
+
     resolve_moss_model = ctx.resolve_moss_model
     specialists = ctx.specialists
     from oida.specialists.catalog import SpecialistCatalog
@@ -112,6 +137,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                     "description": description,
                     "enabled_by_default": bool(decisions.get("available")),
                     "decided_by": decisions.get("model"),
+                    "pass_roles": None,
                 }
                 for key, (name, description) in offered.items()
             ),
@@ -124,48 +150,32 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
         route_preset_id="basic",
         explicit_passes=None,
     ):
-        from harness.types import LISTENING_MODES
-
-        if route_preset_id in {"auto", "auto-speech"}:
-            # The route is decided from the audio when it is heard; a model must serve any of
-            # them, so the selection is checked as the general route and each decided route's
-            # passes run on the model that was checked.
-            route_preset_id = "basic"
         if listening_mode is not None and listening_mode not in LISTENING_MODES:
             raise HTTPException(400, "Unknown AKOÚŌ listening modality")
+        if listening_mode == "agent-native-listening":
+            raise HTTPException(400, "Agent-native listening requires its dedicated gateway route")
+        dsp_preset = False
+        if route_preset_id not in {"auto", "auto-speech"}:
+            try:
+                preset = route_preset(route_preset_id)
+                # Signal and extended spectrum need no installed model. A
+                # pass override of [] on a model route remains a deployment
+                # preflight, as used by existing clients.
+                dsp_preset = not preset.moss_passes and not explicit_passes
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
         if audio_model is not None:
             if model_id is not None:
                 raise HTTPException(400, "Choose model_id or audio_model, not both")
             try:
                 spec = resolve_audio_model(audio_model)
-                preset = route_preset(route_preset_id)
-                target_passes = (
-                    explicit_passes
-                    if explicit_passes is not None
-                    else preset.moss_passes
-                )
-                required = {"transcribe": "transcription", "music": "music_analysis"}
-                roles = {
-                    required.get(name, "fast_perception") for name in target_passes
-                }
-                if preset.direct_moss_modes and explicit_passes is None:
-                    roles.add("deep_perception")
-                if not roles.issubset(spec.roles):
-                    raise ValueError(
-                        "Selected model does not support all listening route roles"
-                    )
-                if spec.provider_id != "oida_moss":
-                    with use_audio_model(audio_model):
-                        from oida.reasoning.contracts import ModelRole
-
-                        engine._assignment(
-                            reasoning_settings.load(),
-                            ModelRole(next(iter(roles), "fast_perception")),
-                        )
-                    return None
-                model_id = spec.id
-            except (ValueError, EngineUnavailable) as exc:
+            except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
+            # An Auto decision and a covenant can change the passes. Validate
+            # their roles from actual recipes once both are known.
+            if spec.provider_id != "oida_moss" or dsp_preset:
+                return None
+            model_id = spec.id
         if model_id is None:
             return None
         resolved = resolve_moss_model(model_id)
@@ -177,6 +187,24 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
         ):
             raise HTTPException(400, "Selected audio model is not installed locally")
         return resolved
+
+    def validate_pass_roles(roles):
+        selection = selected_audio_model()
+        if selection is None or not roles:
+            return
+        spec = resolve_audio_model(selection)
+        missing = set(roles.values()).difference(spec.roles)
+        if missing:
+            raise HTTPException(
+                400, "Selected model does not support listening roles: " + ", ".join(sorted(missing))
+            )
+        if spec.provider_id != "oida_moss":
+            try:
+                settings = reasoning_settings.load()
+                for role in sorted(set(roles.values())):
+                    engine._assignment(settings, ModelRole(role))
+            except (ValueError, EngineUnavailable) as exc:
+                raise HTTPException(400, str(exc)) from exc
 
     @router.get("/listening/options")
     def listening_options():
@@ -218,7 +246,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                     qualification_level="local_runtime_detected",
                 )
             )
-        from oida.reasoning.model_catalog import MODEL_SPECS, describe_audio, find_model_spec
+        from oida.reasoning.model_catalog import MODEL_SPECS, describe_audio
         from oida.reasoning.contracts import ProviderLocality
 
         # Preserve legacy IDs while advertising the equivalent explicit selector.
@@ -399,7 +427,11 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                 "evaluations": ["speech_quality", "aesthetics"],
             },
             compound_routes=compound_listening_routes(),
-            route_presets=_with_auto_route(akouo_manifest()["route_presets"], decisions := audio_health()),
+            route_presets=_with_auto_route(
+                [{**preset, "pass_roles": report_roles(engine, preset["moss_passes"])}
+                 for preset in akouo_manifest()["route_presets"]],
+                decisions := audio_health(),
+            ),
             audio_decisions=decisions,
             controls=available_harness_controls(),
             # A caller may bound a listening's model passes; the ranges a request accepts.
@@ -422,14 +454,106 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
             legacy_policy="Existing model settings preserved; catalog availability is not deployment validation",
         )
 
+    def speech_policy(req):
+        try:
+            checker = covenant_store.engine(override_name=req.covenant)
+        except FileNotFoundError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if req.covenant:
+            active = covenant_store.engine()
+            if active and active.speech_privacy_rule() and active.covenant != checker.covenant:
+                raise HTTPException(423, "Cannot override active speech screening")
+        if not checker or not checker.speech_privacy_rule():
+            return None
+        # Existing source gates still precede even local speech detection.
+        if (
+            checker.refuse_source(req.source_type)
+            or checker.refuse_quiet_hours()
+            or checker.refuse_missing_consent(consent_granted=req.consent_granted)
+        ):
+            raise HTTPException(423, "Source withheld before speech screening")
+        return checker
+
+    def speech_refusal(req, checker, category):
+        checkpoint(seal=True)
+        result = decision_first_refusal(
+            perception_path="oida_owned",
+            source_type=_listening_source(req),
+            refusal=checker.speech_privacy_rule(),
+            refusal_category=category,
+            covenant_engine=checker,
+            remember=bool(getattr(req, "remember", False))
+            and req.privacy_mode != "incognito"
+            and not getattr(req, "ephemeral_delivery", False)
+            and not background.config.incognito,
+        )
+        if record_id := result["route_outcome"]["memory"]["akousma_id"]:
+            owner_journal.record_reference(record_id, record=result["decision_record"])
+            result["akousma_id"] = record_id
+        if retain(req.privacy_mode, checker):
+            broadcaster.publish("listen_decided", {"route_outcome": result["route_outcome"]})
+        return result
+
+    def screened_listen(req, listen):
+        checker = speech_policy(req)
+        if checker is None:
+            return listen(req)
+        # An owner path can change. Screen one bounded in-memory snapshot and
+        # materialize only cleared bytes, including for aperture preparation.
+        try:
+            path = _require_existing_path(req.path)
+            with path.open("rb") as source:
+                raw = source.read(64 * 1024**2 + 1)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, "Cannot open the requested audio input") from exc
+        if len(raw) > 64 * 1024**2:
+            return speech_refusal(req, checker, "detector_unavailable")
+        digest = hashlib.sha256(raw).hexdigest()
+        if req.expected_source_sha256 and req.expected_source_sha256 != digest:
+            raise HTTPException(409, "Retained excerpt content changed")
+        if checker.max_window_seconds() is not None or req.source_admission:
+            from io import BytesIO
+
+            seconds = stream_duration(BytesIO(raw))
+            check_window(checker, seconds)
+            if req.source_admission:
+                try:
+                    req.source_admission.check_policy(
+                        req.source_type, "not_stored" if req.raw_audio_policy == "not_stored" else "temp"
+                    )
+                    req.source_admission.check_duration(seconds)
+                except ValueError as exc:
+                    raise HTTPException(400, str(exc)) from exc
+        try:
+            screen(raw)
+        except SpeechRefusal as exc:
+            return speech_refusal(req, checker, exc.category)
+        checkpoint()
+        with TemporaryDirectory(prefix="screened-", dir=config.data_dir) as folder:
+            frozen = Path(folder) / "input.wav"
+            frozen.write_bytes(raw)
+            bound = req.model_copy(
+                update={
+                    "path": str(frozen),
+                    "expected_source_sha256": digest,
+                    "source_label": req.source_label or path.name,
+                    "raw_audio_policy": "not_stored"
+                    if req.raw_audio_policy == "not_stored"
+                    else "temp",
+                }
+            )
+            bound._speech_screening = checker.covenant.sha256
+            return listen(bound)
+
     @router.post("/listen-event")
     def listen_event_endpoint(req: ListenEventRequest) -> dict[str, object]:
         if req.aperture is not None:
             raise HTTPException(400, "Use the gateway for portable aperture requests")
-        return execute_listen_event(req)
+        return screened_listen(req, execute_listen_event)
 
     def execute_listen_event(
-        req: ListenEventRequest, *, file_window=None, native_analysis=None, original_answers=None
+        req: ListenEventRequest, *, file_window=None, native_analysis=None, original_answers=None,
+        owner_capture=None,
     ) -> dict[str, object]:
         from oida.engine_base import use_listening_model
 
@@ -450,14 +574,31 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
             req.route_preset,
             explicit_passes=req.passes,
         )
-        with use_listening_model(model), use_audio_model(req.audio_model):
+        validate_skills(req, req.route_preset)
+        selection = req.audio_model
+        if selection is None and model is not None:
+            # A known legacy checkpoint must also override global provider
+            # assignments. Keep custom, uncatalogued local paths compatible.
+            spec = find_model_spec("oida_moss", model)
+            if spec and spec.selectable and spec.integration_status != "configured_alias":
+                selection = audio_selector(spec)
+        with use_listening_model(model), use_audio_model(selection):
             return run_listen_event(
-                req, file_window=file_window, native_analysis=native_analysis, original_answers=original_answers
+                req, file_window=file_window, native_analysis=native_analysis, original_answers=original_answers,
+                owner_capture=owner_capture,
             )
 
+    @inspection_scope()
     def run_listen_event(
-        req: ListenEventRequest, *, file_window=None, native_analysis=None, original_answers=None
+        req: ListenEventRequest, *, file_window=None, native_analysis=None, original_answers=None,
+        owner_capture=None,
     ) -> dict[str, object]:
+        covenant_engine = None
+
+        def publish(name, payload):
+            if not getattr(req, "ephemeral_delivery", False) and retain(req.privacy_mode, covenant_engine):
+                broadcaster.publish(name, payload)
+
         try:
             checkpoint()
             path = _require_existing_path(req.path)
@@ -470,7 +611,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                 ):
                     raise ValueError("Retained excerpt content changed")
             privacy_mode = _privacy_mode(req.privacy_mode)
-            source_type = _audio_source_type(req.source_type)
+            source_type = _listening_source(req)
             raw_audio_policy = _raw_audio_policy(
                 req.raw_audio_policy
                 or (
@@ -496,6 +637,10 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                 covenant_engine = covenant_store.engine(override_name=req.covenant)
             except FileNotFoundError as exc:
                 raise ValueError(str(exc)) from exc
+            recheck = dispatch_guard(
+                covenant_store, covenant_engine, path, source_type, req.consent_granted,
+                override_name=req.covenant,
+            )
             covenant_rules_applied: list[str] = []
             covenant_withheld: list[dict[str, object]] = []
             if covenant_engine is not None:
@@ -507,7 +652,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                     )
                 )
                 if refusal:
-                    broadcaster.publish(
+                    publish(
                         "listen_withheld",
                         {
                             "covenant": covenant_engine.covenant.id,
@@ -519,6 +664,11 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                         status_code=423,
                         detail=f"withheld under covenant {covenant_engine.covenant.id}: {refusal}",
                     )
+                if (
+                    covenant_engine.speech_privacy_rule()
+                    and req._speech_screening != covenant_engine.covenant.sha256
+                ):
+                    raise HTTPException(423, "Speech screening policy changed before listening")
                 max_window = covenant_engine.max_window_seconds()
                 if max_window is not None:
                     info = audio_info(path)
@@ -527,8 +677,8 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                         if isinstance(info, dict)
                         else 0.0
                     )
-                    if actual_seconds <= 0 or actual_seconds > max_window + 1e-6:
-                        broadcaster.publish(
+                    if not 0 < actual_seconds <= max_window:
+                        publish(
                             "listen_withheld",
                             {
                                 "covenant": covenant_engine.covenant.id,
@@ -562,6 +712,12 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                         raw_audio_policy = _raw_audio_policy(target_policy)
                         covenant_rules_applied.append("do_not_retain:raw-audio")
 
+            # The source declaration can be stricter than the covenant.
+            # Auto hears audio too, so both limits apply before route selection.
+            if req.source_admission is not None:
+                req.source_admission.check_policy(source_type, raw_audio_policy)
+                req.source_admission.check_duration(measured_seconds(path))
+
             from oida.audio_decisions import for_listening
             from oida.stage_timing import stage
 
@@ -577,6 +733,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                 )
                 else req.route_preset
             )
+            recheck()
             with stage("audio_decision"):
                 audio_route = for_listening(
                     requested_for_decision,
@@ -584,6 +741,12 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                     audio_settings,
                     allow_speech=allow_speech_for_decision,
                 )
+            if audio_route is not None:
+                recheck()
+            if covenant_engine and covenant_engine.speech_privacy_rule():
+                if audio_route and audio_route.get("kind") == "speech":
+                    return speech_refusal(req, covenant_engine, "withhold_speech_privacy")
+                covenant_rules_applied.append(covenant_engine.speech_privacy_rule())
             if covenant_engine is not None and audio_route is not None:
                 audio_route, audio_route_withheld = covenant_engine.redact_audio_route(
                     audio_route
@@ -601,6 +764,9 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                 passes, pass_rules = covenant_engine.filter_passes(passes)
                 covenant_rules_applied.extend(pass_rules)
 
+            validate_skills(req, preset.id)
+            roles = report_roles(engine, passes)
+            validate_pass_roles(roles)
             metadata: dict[str, object] = {"raw_audio_policy": raw_audio_policy}
             if file_window is not None:
                 metadata["file_window"] = file_window
@@ -617,6 +783,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                 metadata["location"] = location
             from oida.stage_timing import stage
 
+            capture_options = owner_capture.source_options(req, metadata) if owner_capture else {}
             with stage("prepare_segment"):
                 segment = audio_segment_from_path(
                     path,
@@ -625,6 +792,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                         source_type=source_type,
                         label=req.source_label,
                         device_id=req.device_id,
+                        **capture_options,
                     ),
                     privacy_mode=privacy_mode,
                     ephemeral=raw_audio_policy in {"temp", "not_stored"},
@@ -633,6 +801,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                     else None,
                     metadata=metadata,
                 )
+            plan, modes = plan_for_report(req, preset)
             if req.source_admission is not None:
                 # Covenants may narrow retention after the first policy check.
                 req.source_admission.check_policy(source_type, raw_audio_policy)
@@ -662,12 +831,13 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                     ) from exc
                 except EvidenceUnavailable as exc:
                     raise HTTPException(503, str(exc)) from exc
-                owner_journal.save(
-                    "apparatus_decision",
-                    apparatus_decision["decision"]["id"],
-                    apparatus_decision,
-                )
-                broadcaster.publish(
+                if retain(privacy_mode, covenant_engine):
+                    owner_journal.save(
+                        "apparatus_decision",
+                        apparatus_decision["decision"]["id"],
+                        apparatus_decision,
+                    )
+                publish(
                     "listen_decided", {"apparatus_decision": apparatus_decision}
                 )
                 if not apparatus_decision["measurement_permitted"]:
@@ -675,7 +845,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                         status_code=409,
                         detail={"apparatus_decision": apparatus_decision},
                     )
-            broadcaster.publish(
+            publish(
                 "listen_started",
                 {"path": str(path), "route_preset": preset.id, "source": source_type},
             )
@@ -707,13 +877,16 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                     allow_external_text=req.allow_external_text,
                     allow_external_memory=req.allow_external_memory,
                     includes_memory=bool(req.context_refs),
+                    stop_check=recheck,
                     deadline=dispatch_deadline(passes),
                     focus=focus,
+                    listening_modes=modes,
                     limits=pass_limits(req),
                 ) as audio_policy,
             ):
                 from oida.specialists.dispatch import interpret
 
+                recheck()
                 with stage("interpret"):
                     perception, interpretation_status = interpret(
                         engine,
@@ -728,6 +901,8 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
             origin = metadata.get("file_window") or metadata.get("live_window") or {
                 "start_seconds": 0, "clock": "source asset time"
             }
+            if req.specialist_tasks:
+                recheck()
             with stage("specialists"):
                 specialist_evidence = (
                     specialists.execute(
@@ -754,28 +929,8 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
             for lane in specialist_evidence:
                 lane["time_origin"] = origin
             checkpoint()
-            current_checker = covenant_store.engine(override_name=req.covenant)
-            if current_checker is not None:
-                if (
-                    current_checker.refuse_source(source_type)
-                    or current_checker.refuse_quiet_hours()
-                ):
-                    raise HTTPException(
-                        423,
-                        "withheld under current covenant: source no longer permitted",
-                    )
-                if current_checker.covenant != (
-                    covenant_engine.covenant if covenant_engine else None
-                ):
-                    raise HTTPException(
-                        423,
-                        "withheld under current covenant: policy changed during listening",
-                    )
-            elif covenant_engine is not None:
-                raise HTTPException(
-                    423,
-                    "withheld under current covenant: policy changed during listening",
-                )
+            recheck()
+            current_checker = covenant_engine
             perception_dict = ctx.server.report_to_dict(perception)
             if covenant_engine is not None:
                 perception_dict, perception_withheld = (
@@ -783,7 +938,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                 )
                 covenant_withheld.extend(perception_withheld)
             command_output = build_harness_output(
-                perception_dict, command=preset.akouo_command, mode=req.listening_mode
+                perception_dict, command=preset.akouo_command, planned=plan, mode=req.listening_mode
             )
             if covenant_engine is not None:
                 command_output, claim_withheld = covenant_engine.redact_command_output(
@@ -793,7 +948,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
             event = listening_event_dict(
                 perception_dict,
                 command_output=command_output,
-                segment=segment,
+                segment=owner_capture.live_segment if owner_capture and owner_capture.live_segment else segment,
                 route_preset_id=preset.id,
                 enabled_skill_ids=req.enabled_skill_ids,
                 disabled_skill_ids=req.disabled_skill_ids,
@@ -804,6 +959,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                 # the account's title. Never stored: the block above is a digest.
                 identity_text=audio_policy.listening_identity.text,
             )
+            attach_plan_receipt(event, req, preset, roles, audio_policy)
             if specialist_evidence:
                 event["specialist_evidence"] = specialist_evidence
                 event["listening_task_status"] = [
@@ -826,6 +982,10 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                 covenant_withheld.append(
                     {"rule": "do_not_reveal", "subject": "song-identity", "count": 1}
                 )
+            if req.song_id and preset.id == "music":
+                recheck()
+                if privacy_mode == "incognito" or background.config.incognito:
+                    song_identity_withheld = "Song identity withheld during private listening."
             enrich_music_id(
                 event,
                 path,
@@ -851,9 +1011,10 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                         engine, str(path), passes, source, config.moss_chunk_seconds
                     ),
                 )
-                owner_journal.save(
-                    "apparatus_decision", refreshed["decision"]["id"], refreshed
-                )
+                if retain(privacy_mode, covenant_engine):
+                    owner_journal.save(
+                        "apparatus_decision", refreshed["decision"]["id"], refreshed
+                    )
                 if not refreshed["measurement_permitted"] or refreshed.get(
                     "execution_bindings"
                 ) != apparatus_decision.get("execution_bindings"):
@@ -869,22 +1030,23 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
             checkpoint(seal=True)
             with stage("memory_similarity"):
                 event = memory.enrich_event(event)
-            if getattr(req, "ephemeral_delivery", False):
-                # Public delivery may not become history even when an owner opts
-                # into retaining ordinary incognito sessions.
+            recheck()
+            if owner_capture:
+                owner_capture.finish(ctx, event, current_checker)
+            if getattr(req, "ephemeral_delivery", False) or not retain(privacy_mode, current_checker):
                 background.finish_action(None)
             else:
-                may_retain = not (current_checker and current_checker.forbids_retention("memory"))
-                background.finish_action(event if may_retain else None)
-                broadcaster.publish(
+                background.finish_action(event)
+                publish(
                     "listen_completed",
                     {"listening_event": event, "route_preset": preset.id},
                 )
         except ValueError as exc:
-            broadcaster.publish("listen_failed", {"detail": str(exc)})
+            publish("listen_failed", {"detail": str(exc)})
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {
             "listening_event": event,
+            "retention_allowed": retain(privacy_mode, current_checker) and not getattr(req, "ephemeral_delivery", False),
             "perception_report": perception_dict,
             "command_output": command_output,
             "background": background.status()
@@ -940,7 +1102,11 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                 and payload.get("memory", "none") != "none"
             ):
                 raise HTTPException(423, "Incognito refuses native persistence")
+            if ("consent_granted" in payload
+                    and payload["consent_granted"] is not req.consent_granted):
+                raise HTTPException(400, "Conflicting native consent declarations")
             payload.update(
+                consent_granted=req.consent_granted,
                 path=req.path,
                 operation_id=req.operation_id or payload.get("operation_id"),
             )
@@ -951,7 +1117,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
             return ctx.native_listen(native_request)
         return operations.run(
             req.operation_id,
-            timed(lambda: gateway_listen_impl(req)),
+            timed(lambda: screened_listen(req, gateway_listen_impl)),
             deadline_at=checked_deadline(req.deadline_at),
         )
 
@@ -984,7 +1150,11 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                     != req.expected_source_sha256
                 ):
                     raise HTTPException(409, "Retained excerpt content changed")
-            ctx.source_preflight("file", req.seconds, req.route_preset, req.remember)
+            ctx.source_preflight("file", req.seconds, req.route_preset, req.remember, req.consent_granted)
+            checker = speech_policy(req)
+            admitted = covenant_store.engine(override_name=req.covenant)
+            require_current(covenant_store, admitted, "file", req.consent_granted, override_name=req.covenant)
+            check_window(admitted, req.seconds)
             path = _require_existing_path(req.path)
             try:
                 with audio_window(
@@ -992,7 +1162,13 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                     start_seconds=req.start_seconds,
                     seconds=req.seconds,
                     temp_dir=config.data_dir / "source-capture-temp",
+                    wav_subtype=req.wav_subtype,
+                    screen=screen if checker else None,
                 ) as (window, metadata):
+                    require_current(
+                        covenant_store, admitted, "file", req.consent_granted, override_name=req.covenant
+                    )
+                    check_window(admitted, metadata["duration_seconds"])
                     if (
                         req.expected_source_sha256
                         and metadata["source_sha256"] != req.expected_source_sha256
@@ -1002,6 +1178,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                         {
                             **req.model_dump(
                                 exclude={
+                                    "wav_subtype",
                                     "start_seconds",
                                     "seconds",
                                     "expected_source_sha256",
@@ -1017,11 +1194,15 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                             "capture_trigger": "manual-file-window",
                         }
                     )
+                    if checker:
+                        request._speech_screening = checker.covenant.sha256
                     if req.library_parent_sound_id:
                         # Preserve the caller's sound reference alongside the independently
                         # measured bytes even when no extra Library copy is retained.
                         metadata = {**metadata, "declared_parent_sound_id": req.library_parent_sound_id}
                     return gateway_listen_impl(request, file_window=metadata)
+            except SpeechRefusal as exc:
+                return speech_refusal(req, checker, exc.category)
             except (ValueError, RuntimeError) as exc:
                 raise HTTPException(400, str(exc)) from exc
 
@@ -1103,13 +1284,22 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                 raise HTTPException(
                     423, "Private delivery forbids retained spectral views"
                 )
+            if req.source_admission is not None:
+                try:
+                    req.source_admission.check_policy(
+                        req.source_type, "not_stored" if req.raw_audio_policy == "not_stored" else "temp"
+                    )
+                    req.source_admission.check_duration(measured_seconds(path))
+                except ValueError as exc:
+                    raise HTTPException(400, str(exc)) from exc
             if checker:
-                info = audio_info(path)
-                limit = checker.max_window_seconds()
+                if checker.forbids_spectral_detail():
+                    raise HTTPException(423, "Spectral detail withheld by active covenant")
+                check_window(checker, measured_seconds(path))
                 if (
                     checker.refuse_source(req.source_type)
                     or checker.refuse_quiet_hours()
-                    or (limit is not None and info["durationSeconds"] > limit)
+                    or checker.refuse_missing_consent(consent_granted=req.consent_granted)
                 ):
                     raise HTTPException(
                         423, "Aperture withheld by source or window covenant"
@@ -1158,45 +1348,45 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
             checker = covenant_store.engine(override_name=req.covenant)
             if checker is None:
                 raise
-            source_type = _audio_source_type(req.source_type)
+            source_type = _listening_source(req)
             detail = str(exc.detail)
             decision = decision_first_refusal(
                 perception_path="oida_owned",
                 source_type=source_type,
                 refusal=detail.split(": ", 1)[-1],
                 covenant_engine=checker,
-                remember=req.remember,
+                remember=req.remember and retain(req.privacy_mode, checker),
                 gate="capture"
                 if "bounded" in detail or "window" in detail
                 else "input",
             )
-            broadcaster.publish(
-                "listen_decided",
-                {
-                    "route_outcome": decision["route_outcome"],
-                    "source": source_type,
-                },
-            )
+            if retain(req.privacy_mode, checker):
+                broadcaster.publish(
+                    "listen_decided",
+                    {
+                        "route_outcome": decision["route_outcome"],
+                        "source": source_type,
+                    },
+                )
             return {
                 **decision,
                 "background": background.status()
                 if req.response_mode == "full"
                 else {},
             }
+        if result.get("outcome") == "refused":
+            return result
         event = result["listening_event"]
         trace = None
         remembered: dict[str, Any] | None = None
-        memory_retention_rule = None
-        if isinstance(event, dict) and event.get("covenant"):
-            checker = covenant_store.engine(override_name=req.covenant)
-            if checker is not None:
-                memory_retention_rule = checker.forbids_retention("memory")
+        checker = covenant_store.engine(override_name=req.covenant)
+        memory_retention_rule = checker and checker.forbids_retention("memory")
         if req.remember and memory_retention_rule:
             # Retention refused under the covenant: reported, never silent.
             event.setdefault("covenant", {}).setdefault("withheld", []).append(
                 {"rule": "do_not_retain", "subject": "memory", "count": 1}
             )
-        elif req.remember and req.privacy_mode != "incognito":
+        elif req.remember and retain(req.privacy_mode, checker):
             from oida.stage_timing import stage
 
             # History was published before the durable writes. Keep partial IDs out
@@ -1259,7 +1449,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                     source_type=req.source_type,
                     file_window=file_window,
                     parent_sound_id=req.library_parent_sound_id,
-                    blocked=req.privacy_mode == "incognito"
+                    blocked=not retain(req.privacy_mode, checker)
                     or req.raw_audio_policy == "not_stored"
                     or req.ephemeral_delivery
                     or bool(
@@ -1270,14 +1460,17 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                         )
                     ),
                 )
+        retention_allowed = retain(event.get("privacy_mode"), checker) and not req.ephemeral_delivery
         if req.response_mode == "summary":
             from oida.listening_response import compact_listening_result
 
             return {
                 **compact_listening_result(
-                    event, remembered=remembered, remember_requested=req.remember
+                    event, remembered=remembered, remember_requested=req.remember,
+                    retrievable=retention_allowed and bool(ctx.find_listening_event(event["id"])),
                 ),
                 "library_audio": library_audio,
+                "retention_allowed": retention_allowed,
             }
         earworm = (
             trace.get("earworm")
@@ -1291,6 +1484,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
             "outcome": "listened",
             "library_audio": library_audio,
             **result,
+            "retention_allowed": retention_allowed,
             "earworm": earworm,
             "trace": trace,
             "akousma_id": remembered.get("akousma_id") if remembered else None,
@@ -1317,13 +1511,14 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
         remember: bool = Form(True),
         device: str | None = Form(None),
         armed_at: str | None = Form(None),
+        consent_granted: Literal["true", "false"] = Form("false"),
     ) -> dict[str, object]:
         """The remote ear: a phone records (past ring slice or future window),
         uploads the sound with its optional GPS fix, and gets the listening
         back. The server keeps the WAV, writes the akousma — the sound plus
         its listening file — into the shared store, and returns the results
         for the remote UI."""
-        saved = save_upload(file)
+        saved = save_admitted_upload(ctx, file, "live_input", consent_granted == "true")
         location: dict[str, Any] | None = None
         if lat is not None and lon is not None:
             location = {"lat": lat, "lon": lon, "source": "gps"}
@@ -1340,6 +1535,8 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
             privacy_mode="session",
             source_type="live_input",
             source_label="oída remote ear",
+            response_mode="full",
+            consent_granted=consent_granted == "true",
             raw_audio_policy="external_ref",
             capture_direction=direction,
             capture_seconds=seconds,
@@ -1352,7 +1549,14 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
             user_notes=notes,
             tags=["remote-ear", *tag_list],
         )
-        result = gateway_listen_endpoint(request)
+        try:
+            result = gateway_listen_endpoint(request)
+        except Exception:
+            cleanup_failed_upload(Path(saved["raw_path"]))
+            raise
+        if result.get("outcome") != "listened" or not result.get("listening_event"):
+            cleanup_failed_upload(Path(saved["raw_path"]))
+            return {**result, "remote": {"direction": direction, "seconds": seconds}}
         event = (
             result["listening_event"]
             if isinstance(result.get("listening_event"), dict)
@@ -1363,10 +1567,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
             "seconds": seconds,
             "stored_path": str(saved["path"]),
         }
-        event_covenant = (
-            event.get("covenant") if isinstance(event.get("covenant"), dict) else None
-        )
-        retention_checker = covenant_store.engine() if event_covenant else None
+        retention_checker = covenant_store.engine()
         if retention_checker is not None and retention_checker.forbids_retention(
             "raw-audio"
         ):
@@ -1384,7 +1585,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                     {"rule": "do_not_retain", "subject": "memory", "count": 1}
                 )
             return {**result, "remote": remote_info}
-        if not remember:
+        if not remember or not retain(event.get("privacy_mode"), retention_checker):
             return {**result, "remote": remote_info}
 
         trace = memory.remember(event, user_notes=None, tags=["remote-ear", *tag_list])
@@ -1449,7 +1650,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                     "contract": event.get("contract") or "oida/listening-event/v0.3",
                     "summary": aggregate.get("short_summary") or aggregate.get("title"),
                     "aggregate": aggregate,
-                    "claim_summary": command_output.get("claim_summary"),
+                    "claim_summary": local_claims(command_output.get("claim_summary")),
                     "route_preset": route_preset_name,
                     "event_id": event.get("id"),
                     "listening_context": event.get("listening_context") or {},
@@ -1493,7 +1694,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                         "trigger": "remote-ear",
                         "armed_at": armed_at,
                     },
-                    covenant=event_covenant,
+                    covenant=event.get("covenant"),
                     listening_identity=(
                         event.get("listening_identity")
                         if isinstance(event.get("listening_identity"), dict)
@@ -1591,7 +1792,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                 route_preset_id=req.route_preset,
                 command=req.command,
                 question=req.question,
-                remember=req.remember,
+                remember=req.remember and retain(req.privacy_mode),
                 memory=memory,
                 privacy_mode=_privacy_mode(req.privacy_mode),
                 raw_audio_policy=_raw_audio_policy(req.raw_audio_policy),
@@ -1601,7 +1802,10 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                 listening_identity_snapshot=current_listening_identity_snapshot(),
             )
             listening_event = result.get("listening_event")
-            if isinstance(listening_event, dict):
+            result["retention_allowed"] = retain(req.privacy_mode) and isinstance(listening_event, dict)
+            if not retain(req.privacy_mode):
+                background.finish_action(None)
+            elif isinstance(listening_event, dict):
                 background.finish_action(listening_event)
                 broadcaster.publish(
                     "host_listen_completed",
@@ -1636,26 +1840,32 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
         try:
             preset = route_preset(req.route_preset)
             source_event = dict(req.event or {})
+            path = _rerun_path(source_event, req.path)
+            source = source_event.get("source")
+            source_type = _audio_source_type(
+                str(source.get("type") or "file") if isinstance(source, dict) else "file"
+            )
+            covenant_engine, passes, covenant_rules_applied, recheck = prepare_covenant_perception(
+                path,
+                source_type=source_type,
+                passes=preset.moss_passes,
+                consent_granted=req.consent_granted,
+            )
             path, segment, privacy_mode, raw_audio_policy = _rerun_segment(
                 source_event,
-                path_override=req.path,
+                path_override=str(path),
                 privacy_mode=req.privacy_mode,
                 raw_audio_policy=req.raw_audio_policy,
             )
-            source = (
-                source_event.get("source")
-                if isinstance(source_event.get("source"), dict)
-                else {}
-            )
-            covenant_engine, passes, covenant_rules_applied = (
-                prepare_covenant_perception(
-                    path,
-                    source_type=str(source.get("type") or "file"),
-                    passes=preset.moss_passes,
-                )
-            )
             covenant_withheld: list[dict[str, object]] = []
+            validate_skills(req, preset.id)
+            roles = report_roles(engine, passes)
+            plan, modes = plan_for_report(req, preset)
+            recheck()
             with engine.request_policy(
+                source_type=source_type,
+                stop_check=recheck,
+                listening_modes=modes,
                 privacy_mode=privacy_mode,
                 covenant_engine=covenant_engine,
                 allow_external_source=req.allow_external_audio,
@@ -1684,7 +1894,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                 )
                 covenant_withheld.extend(perception_withheld)
             command_output = build_harness_output(
-                perception_dict, command=preset.akouo_command
+                perception_dict, command=preset.akouo_command, planned=plan
             )
             if covenant_engine is not None:
                 command_output, claim_withheld = covenant_engine.redact_command_output(
@@ -1705,12 +1915,14 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                 # the account's title. Never stored: the block above is a digest.
                 identity_text=audio_policy.listening_identity.text,
             )
+            attach_plan_receipt(event, req, preset, roles, audio_policy)
             if covenant_engine is not None:
                 event["covenant"] = covenant_engine.event_block(
                     rules_applied=covenant_rules_applied,
                     withheld=covenant_withheld,
                 )
             event = memory.enrich_event(event)
+            recheck()
             trace = None
             memory_refusal = (
                 covenant_engine.forbids_retention("memory")
@@ -1721,7 +1933,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                 event.setdefault("covenant", {}).setdefault("withheld", []).append(
                     {"rule": "do_not_retain", "subject": "memory", "count": 1}
                 )
-            elif req.remember and privacy_mode != "incognito":
+            elif req.remember and retain(privacy_mode, covenant_engine):
                 trace = memory.remember(
                     event, tags=["route-rerun", f"route-{preset.id}"]
                 )
@@ -1733,7 +1945,8 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                 min_abs_signal_delta=req.comparison_min_abs_signal_delta,
                 changed_only=req.comparison_changed_only,
             )
-            background.finish_action(event)
+            recheck()
+            background.finish_action(event if retain(privacy_mode, covenant_engine) else None)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {
@@ -1754,5 +1967,6 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
     return router, {
         "audio_health": audio_health,
         "gateway_listen_endpoint": gateway_listen_endpoint,
+        "execute_listen_event": execute_listen_event,
         "validate_listening_selection": validate_listening_selection,
     }

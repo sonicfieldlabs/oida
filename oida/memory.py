@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from oida.retention import may_retain
 from oida.config import data_dir
 from oida.contracts import new_id, now_iso
 from oida.privacy import redact_event_audio_for_policy
@@ -81,6 +82,8 @@ class AkousmataStore:
         return self.root / "traces"
 
     def remember(self, event: dict[str, Any], *, original_answers=None, user_notes: str | None = None, tags: list[str] | None = None) -> dict[str, Any]:
+        if not may_retain(event.get("privacy_mode"), self.current_policy() if self.current_policy else None):
+            raise ValueError("Trace retention withheld by privacy policy")
         self.traces_dir.mkdir(parents=True, exist_ok=True)
         similar = self.similar_to_event(event, limit=5)
         event_id = str(event.get("id") or new_id("evt"))

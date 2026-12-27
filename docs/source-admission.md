@@ -334,6 +334,10 @@ establishes provider freshness, consent truth or public disclosure permission.
 `GET /inputs/devices` enumerates AVFoundation audio devices on the owner Mac.
 `POST /inputs/start` accepts an enumerated `device_id` and matching `device_label`;
 it rejects a changed device identity and a second concurrent producer.
+The fixed 20-second ring must fit the active window limit. Both this route
+and `POST /inputs/system-output/start` accept `consent_granted` as a JSON
+boolean. When consent is required, only an explicit `true` enables capture.
+The reader rechecks policy during monitoring and closes on revocation.
 `POST /inputs/{id}/status` renews the 45-second lease and returns completed WAV
 chunk descriptors, actual sample rate/channel count, and DSP input level.
 `GET /inputs/{id}/chunks/{sequence}` serves only a chunk in that session's bounded
@@ -346,33 +350,97 @@ few seconds of buffering. The device's native rate/channels are reported rather
 than resampled into a purported capture capability. Sessions start only through
 explicit local-owner controls and expire if the dashboard stops renewing them.
 
+### Capture controls and consent
+
+The immediate and scheduled acquisition requests and the window lease
+re-listening request accept `consent_granted`. A station's configured grant
+remains a separate prerequisite. When consent is required, include it in
+each request. The same rule applies to reruns and generated-output listens.
+
+`POST /native/system-audio/analyze`, `/live/capture`, `/background/capture`
+and `/background/capture-request` accept a preset, an optional
+`listening_mode` and `focus_question`, and either `model_id` or `audio_model`.
+For a queued desktop request the claiming listener receives the focus and
+grant. Status polling omits them. Native system capture accepts an optional
+`operation_id` and returns `discard_capture` for the desktop to release the
+temporary file it owns. It grants no permission for external audio inference.
+
 
 ### Dashboard listening selection
 
-`POST /gateway/listen` and `POST /listen-event` accept optional `model_id` and
-`listening_mode`. The model resolves against the owner's installed/configured
-MOSS catalog; the modality must be in AKOÚŌ's canonical `LISTENING_MODES`.
-Invalid selections are refused before audio inspection or inference. Model
-selection is request-local across report passes and prepared input bindings,
-including exception cleanup; it never changes global model assignments.
-Omitting the fields preserves the existing route defaults and modality chain.
+Read `GET /listening/options` before choosing a deployment. The dashboard
+uses `route_presets[].id`, `controls.selectable_modes[]`, and the available
+local entries in `models[]`. Discovery does not start inference. The separate
+`POST /engine/warm-selection` action takes an installed MOSS `audio_model`
+object and a fresh `operation_id`. Check the returned model and deployment
+before reporting readiness. Loading a selection leaves shared assignments intact.
 
-Configured-source acquisition and job requests accept the same optional fields
-and validate them before capture. `GET /listening/options` exposes owner-derived
-models, resident state, routes, and modalities without starting model execution.
-Music analysis remains an existing perception pass. Non-acoustic observations
-continue through the observation API and never become audio by selecting a model.
+`POST /gateway/listen` and `POST /listen-event` accept `route_preset` (default
+`basic`), optional `listening_mode`, `focus_question` (up to 4096 Unicode code
+points) and either a complete `audio_model` selector or a legacy local
+`model_id`. Copy `provider_id`, `model_id` and `deployment_id` together from
+one discovered selector. Omit the model for DSP-only Signal. A selection
+applies to one listen. The owner checks the effective route and may refuse
+an incompatible deployment. A request gives no permission to send audio,
+speech, text or memory externally. Non-acoustic observations stay on the
+observation API.
 
-Dashboard gateway and configured-source requests can set `response_mode: "summary"`.
-The default remains `"full"` for existing clients. Summary replies contain the
-current event's source, segment, apparatus, aggregate and route summaries, plus
-the canonical memory ID and save status. They omit complete background history
-and repeated Earworm context; remembering still saves the full event through the
-existing owner path before returning. Refusals also omit background history in
-summary mode. No model result is inferred from a successful capture receipt.
+For an explicitly authorized input, pass `consent_granted` as a JSON boolean.
+It defaults to `false`. Use the literal form string `true` or `false` on
+`/upload`, `/live/ingest` and `/remote/listen`. Forward the same decision to
+the upload and analysis of that input. A later capture, replay or analysis
+requires its own decision. Starting a live buffer grants no further consent.
+Pi's file permission and the browser's microphone permission are separate.
+
+In the standalone dashboard, the browser microphone records the next window.
+The owner may retain the upload and session. Open the Mac app for private
+capture, system audio or Past. The separate phone page at `/remote` can
+arm its own bounded microphone buffer. Sending a window, including location
+and saving to Akousmata are separate choices.
+
+For one external WAV, open **Settings → Listening → External listening**.
+**Check local status** reads existing qualifications offline. Select an exact
+qualified target and effort, then a PCM16 WAV of up to 60 seconds and 12 MB
+(mono or stereo, 8–48 kHz). Confirm consent, audio transfer and possible
+speech separately. Sending a question or the active saved identity requires
+explicit text permission. The provider may retain submitted material. The
+reading stays in that view. Keep the operation ID to reconcile an unconfirmed
+delivery. See [agent listening](agent-listening.md) for qualification and receipts.
+
+| Endpoint | Default response | Time bounds |
+| --- | --- | --- |
+| `POST /gateway/listen` | `summary` | The supplied file, subject to owner policy |
+| `POST /gateway/listen-window` | `summary` | Default 10 seconds, maximum 60 seconds |
+| `POST /sources/capture/{source_id}/listen` | `full` | Required positive `seconds`, maximum 300 seconds |
+| `POST /sources/capture/{source_id}/jobs` | `full` for the result | Same acquisition bounds. Submission returns a queued receipt |
+| `POST /listen-event` | Listening event and report | No `response_mode` parameter |
+
+On the gateway and configured-source routes, set `response_mode` explicitly
+to `"full"` for a complete event or `"summary"` for a bounded reply. A queued
+receipt, missing event, or reference alone establishes no listening result.
+Check `outcome`, including `refused` with a null event, and the nested route
+decision and recovery. Withholding can also return HTTP 423. Do not infer
+retention from a successful response or retry a denied listen.
+Treat `retention_allowed: false` as view only. A summary or excerpt cannot
+serve as an event for `/memory/remember` or `/generation/prompt`. Use an
+authorized full event and check the corresponding storage receipt before
+claiming that a reading was saved.
+
+For example, a file already admitted to this owner can be inspected with
+`POST /gateway/listen-window` and this payload.
+
+```json
+{"path":"fixture.wav","route_preset":"signal","start_seconds":0,"seconds":10,"response_mode":"summary","remember":false}
+```
+
+The CLI command `oida listen fixture.wav --command /listen --validate` uses the
+report harness and writes a local journal. For per-request deployment selection
+use the gateway or `oida_listen` through MCP. In Pi, supply explicit
+`permission: true` and a stable operation ID for the authorized local file.
 
 `POST /gateway/listen-window` accepts the gateway fields plus `start_seconds`
-(0–86400, default 0) and `seconds` (greater than 0, at most 10, default 10). It
+(0–86400, default 0) and `seconds` (greater than 0, at most 60, default 10).
+Stricter source or Covenant limits still apply. It
 admits ordinary uploaded files only. Source/retention preflight runs before
 slicing, and normal selection, covenant and input gates still run on the window.
 The temporary native-rate, native-channel WAV contains only the available window;

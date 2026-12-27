@@ -1,26 +1,24 @@
 from __future__ import annotations
 
-CLAIM_CATEGORIES = ["heard", "measured", "inferred", "interpreted", "speculative", "undetermined"]
+from akouo_contract import load_manifest
 
-LISTENING_MODES = [
-    "agent-native-listening",
-    "signal-inspection-listening",
-    "acoulogical-object-listening",
-    "embodied-affective-listening",
-    "transductive-media-listening",
-    "corpus-listening",
-    "forensic-archival-listening",
-    "ecological-posthuman-listening",
-    "critical-political-listening",
-    "musical-aesthetic-listening",
-    "symbolic-fictional-listening",
-    "audiovisual-scenic-listening",
-    "voice-speech-listening",
-    "accessibility-normative-listening",
-    "material-event-listening",
-    "memory-lineage-listening",
-    "sovereign-listening",
+AKOUO_OWNER = load_manifest()
+SPEECH_EVIDENCE = "oida:perception:speech-content"
+
+CLAIM_CATEGORIES = [
+    "heard",
+    "measured",
+    "inferred",
+    "interpreted",
+    "speculative",
+    "undetermined",
 ]
+
+MODE_GUIDANCE = {
+    s["id"]: s["summary"] for s in AKOUO_OWNER["skills"] if s["kind"] == "mode"
+}
+LISTENING_MODES = list(MODE_GUIDANCE)
+
 
 def empty_claim_taxonomy() -> dict[str, list[dict[str, str]]]:
     return {category: [] for category in CLAIM_CATEGORIES}

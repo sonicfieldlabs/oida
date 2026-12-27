@@ -13,6 +13,18 @@ the canonical native-evidence extension keeps clocks, source and analysis regist
 per-window measurements, claim/pass references and derived-from relations separate.
 Claims describe digital measurements, never physical ultrasonic capture or hearing.
 
+When a covenant requires consent, provide the JSON boolean `consent_granted`
+on the top-level request to either endpoint. A permission reference alone
+cannot grant consent. A covenant withholding spectral detail blocks the
+spectral preview, native analysis and retained views. Oída checks the measured
+duration of the hash-bound input before DSP and verifies the policy again
+before publication.
+
+`POST /sources/spectrum` also takes the top-level `consent_granted` boolean.
+Keep `permission: "granted"` and `permission_ref` for the analysis permission.
+The owner refuses unscreened spectrum measurements when a covenant requires
+speech screening or withholds spectral detail.
+
 `memory` defaults to `none`. `record` retains bounded summary measurements and
 omission reasons, with no numeric arrays or audio. `record_audio` additionally
 requires `derivatives_permitted: true` and an explicit future Unix `expires_at`

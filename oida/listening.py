@@ -4,13 +4,13 @@ import re
 from pathlib import Path
 from typing import Any
 
-from harness.akouo.command import build_apparatus
+from harness.akouo.command import build_apparatus, local_claims
 from oida.accountable import (
     attributable_disagreements,
     listening_context_for_report,
     listening_provenance_for_report,
 )
-from oida.akouo_skills import RoutePreset, resolve_route_skill_ids, route_preset, skill_manifest
+from oida.akouo_skills import SKILL_MODES, RoutePreset, resolve_route_skill_ids, route_preset, skill_manifest
 from oida.contracts import (
     AkousmataLinks,
     AudioSegment,
@@ -151,9 +151,9 @@ def _routes_from_command_output(
         if isinstance(claim, dict) and claim.get("statement"):
             uncertainty.append(str(claim["statement"]))
     routes = []
-    for index, skill_id in enumerate(selected_skill_ids):
+    for skill_id in selected_skill_ids:
         skill = skill_manifest(skill_id)
-        output = _output_for_skill(skill.listening_mode, outputs, index)
+        output = _output_for_skill(skill.id, outputs)
         routes.append(
             ListeningRouteResult(
                 route_id=skill.id,
@@ -169,14 +169,16 @@ def _routes_from_command_output(
     return routes
 
 
-def _output_for_skill(listening_mode: str, outputs: list[Any], index: int) -> dict[str, Any]:
-    for output in outputs:
-        if isinstance(output, dict) and str(output.get("listening_mode") or "").startswith(listening_mode):
-            return output
-    dict_outputs = [output for output in outputs if isinstance(output, dict)]
-    if dict_outputs:
-        return dict_outputs[index % len(dict_outputs)]
-    return {}
+def _output_for_skill(skill_id: str, outputs: list[Any]) -> dict[str, Any]:
+    mode = SKILL_MODES.get(skill_id)
+    return next(
+        (
+            item
+            for item in outputs
+            if isinstance(item, dict) and mode and item.get("listening_mode") == mode
+        ),
+        {},
+    )
 
 
 def _skill_summary(skill_id: str, report: dict[str, Any], command_output: dict[str, Any], output: dict[str, Any]) -> str:
@@ -200,7 +202,9 @@ def _skill_summary(skill_id: str, report: dict[str, Any], command_output: dict[s
         return "Grounded listening observations are ready to be translated into future transformation prompts; no audio is generated here."
     if output.get("main_reading"):
         return str(output["main_reading"])
-    return str(command_output.get("synthesis") or _summary_from_report(report))
+    if command_output:
+        return f"No separate {skill_manifest(skill_id).name} reading was produced."
+    return _summary_from_report(report)
 
 
 def _skill_structured_output(
@@ -219,9 +223,11 @@ def _skill_structured_output(
         "route_preset": preset.id,
         "akouo_command": preset.akouo_command,
         "akouo_output": output,
+        "akouo_mode": SKILL_MODES.get(skill_id),
+        "mode_status": "post_interpretation" if output else "omitted" if skill_id in SKILL_MODES else "unsupported",
         "evidence_level": routing.get("evidence_level"),
         "features": _features(report),
-        "claim_summary": command_output.get("claim_summary") if isinstance(command_output.get("claim_summary"), dict) else {},
+        "claim_summary": local_claims(command_output.get("claim_summary")),
     }
 
 
@@ -268,6 +274,18 @@ def _aggregate(
     inferred = _claim_hypotheses(claim_summary, "inferred") + _claim_hypotheses(claim_summary, "interpreted")
     signal_facts = _claim_statements(claim_summary, "measured")[:8] or _signal_facts_from_features(_features(report))
     warnings = _uncertainty(report) + _claim_statements(claim_summary, "undetermined")[:6]
+    # Preserve the underlying pass records for evaluation, while keeping an
+    # unsupported caption out of the user-facing account of an all-zero file.
+    if _features(report).get("digitalSilence") is True:
+        observation = "Digital silence. Every decoded sample in this window is zero."
+        return ListeningAggregate(
+            title="Digital silence",
+            short_summary=observation,
+            detailed_summary=observation,
+            primary_tags=["silence"],
+            signal_facts=[observation],
+            warnings=_dedupe([*warnings, "The source and upstream routing cannot be inferred."]),
+        )
     for echoed in _identity_echoes(report, identity_text)[:3]:
         warnings.append(
             "An event label repeated the listening orientation and was not used as the "

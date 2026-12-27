@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from harness.types import AKOUO_OWNER, LISTENING_MODES
 from oida.contracts import to_dict
 
 ListeningMode = Literal[
@@ -23,26 +24,23 @@ ListeningMode = Literal[
 
 AKOUO_CONTRACT_VERSION = "v0.9"
 AKOUO_PUBLIC_COMMANDS = [
-    "/listen",
-    "/full-ear",
-    "/study",
-    "/tech",
-    "/reference",
-    "/litany",
-    "/fiction",
-    "/forensic",
-    "/transduce",
-    "/one-sound-many-ears",
-    "/voice",
-    "/audiovision",
-    "/access",
-    "/field",
-    "/method",
-    "/route",
-    "/remember",
-    "/covenant",
-    "/corpus",
+    cmd["name"] for cmd in AKOUO_OWNER["commands"] if cmd["name"] != "/orchestrate"
 ]
+
+# Local cards and the upstream listening modes are separate vocabularies.
+# No output is attached for an absent mapping or a mode outside this reading.
+SKILL_MODES = {
+    "basic-listener": "acoulogical-object-listening",
+    "spectral-cartographer": "signal-inspection-listening",
+    "signal-health": "signal-inspection-listening",
+    "material-gesture": "material-event-listening",
+    "soundscape-ecology": "ecological-posthuman-listening",
+    "musicological-listener": "musical-aesthetic-listening",
+    "speech-route": "voice-speech-listening",
+    "comparative-memory": "memory-lineage-listening",
+    "extended-spectrum-caution": "signal-inspection-listening",
+    "agent-native-listening": "agent-native-listening",
+}
 
 
 @dataclass(frozen=True)
@@ -148,6 +146,8 @@ ROUTE_PRESET_SCHEMA: dict[str, Any] = {
         "skill_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1},
         "akouo_command": {"type": "string", "pattern": "^/"},
         "direct_moss_modes": {"type": "array", "items": {"type": "string"}},
+        "pass_roles": {"type": ["object", "null"], "additionalProperties": {"type": "string"}},
+        "decided_by": {"type": ["string", "null"]},
         "moss_passes": {
             "type": "array",
             "items": {"type": "string", "enum": ["transcribe", "events", "caption", "speech", "music"]},
@@ -448,6 +448,9 @@ def validate_akouo_manifest() -> list[str]:
     if duplicate_presets:
         errors.append(f"duplicate preset id(s): {', '.join(duplicate_presets)}")
     known = set(skill_ids)
+    for skill_id, mode in SKILL_MODES.items():
+        if skill_id not in known or mode not in LISTENING_MODES:
+            errors.append(f"Invalid AKOÚŌ skill mapping: {skill_id} to {mode}")
     for preset in PRESETS:
         missing = [skill_id for skill_id in preset.skill_ids if skill_id not in known]
         if missing:
@@ -467,6 +470,8 @@ def akouo_manifest() -> dict[str, Any]:
     return {
         "version": "0.9-oida.1",
         "akouo_contract_version": AKOUO_CONTRACT_VERSION,
+        "owner_contract": AKOUO_OWNER["contract"],
+        "skill_modes": dict(SKILL_MODES),
         "schema_version": "0.1",
         "public_commands": AKOUO_PUBLIC_COMMANDS,
         "schemas": {

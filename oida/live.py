@@ -5,7 +5,7 @@ import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
 import numpy as np
@@ -42,12 +42,14 @@ class LiveSession:
     active: bool = True
     cursor_seconds: float = 0.0
     chunks: list[dict[str, Any]] = field(default_factory=list)
+    retain_manifest: bool = True
 
 
 class LiveManager:
-    def __init__(self) -> None:
+    def __init__(self, *, retain_manifest: Callable[[], bool] = lambda: True) -> None:
         self._lock = threading.RLock()
         self.sessions: dict[str, LiveSession] = {}
+        self._retain_manifest = retain_manifest
 
     @_synchronized
     def start(
@@ -70,6 +72,7 @@ class LiveManager:
         normalized_source_type = _source_type(source_type)
         session = LiveSession(
             session_id=session_id,
+            retain_manifest=self._retain_manifest(),
             created_at=now,
             updated_at=now,
             ring_seconds=max(1.0, min(3600.0, ring_value)),
@@ -84,6 +87,7 @@ class LiveManager:
     @_synchronized
     def ingest_saved_upload(self, session_id: str, saved: dict[str, Any]) -> dict[str, Any]:
         session = self.ensure_active(session_id)
+        session.retain_manifest = session.retain_manifest and self._retain_manifest()
         path = str(saved["path"])
         dsp = inspect_path(path)
         features = dsp.get("features") if isinstance(dsp.get("features"), dict) else {}
@@ -115,11 +119,12 @@ class LiveManager:
         return status
 
     @_synchronized
-    def stop(self, session_id: str) -> dict[str, Any]:
+    def stop(self, session_id: str, *, persist: bool = True) -> dict[str, Any]:
         session = self._session(session_id)
         session.active = False
         session.updated_at = datetime.now(timezone.utc).isoformat()
-        self._write_manifest(session)
+        if persist and session.retain_manifest and self._retain_manifest():
+            self._write_manifest(session)
         status = self.status(session_id)
         self._evict_stopped_sessions()
         return status
@@ -136,7 +141,7 @@ class LiveManager:
             self.sessions.pop(session.session_id, None)
 
     @_synchronized
-    def capture_last(self, session_id: str, seconds: float = 10.0) -> dict[str, Any]:
+    def capture_last(self, session_id: str, seconds: float = 10.0, *, before_write=None) -> dict[str, Any]:
         session = self.ensure_active(session_id)
         seconds_value = float(seconds)
         if not math.isfinite(seconds_value):
@@ -150,7 +155,7 @@ class LiveManager:
         output_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         output_path = output_dir / f"{stamp}-oida-capture-last-{math.ceil(capture_seconds)}s.wav"
-        write_capture(selected, output_path, max_seconds=capture_seconds)
+        write_capture(selected, output_path, max_seconds=capture_seconds, before_write=before_write)
         _prune_capture_temp_files()
         segment = audio_segment_from_path(
             output_path,
@@ -182,7 +187,7 @@ class LiveManager:
         }
 
     @_synchronized
-    def capture_window(self, session_id: str, *, end_seconds: float, seconds: float) -> dict[str, Any]:
+    def capture_window(self, session_id: str, *, end_seconds: float, seconds: float, before_write=None) -> dict[str, Any]:
         session = self.ensure_active(session_id)
         if not math.isfinite(end_seconds) or not math.isfinite(seconds) or not 0 < seconds <= 60:
             raise ValueError("Historical windows require a finite duration of at most 60 seconds")
@@ -203,7 +208,7 @@ class LiveManager:
         if abs(covered - seconds) > 1e-4:
             raise ValueError("Requested interval has a gap")
         output = uploads_dir() / (uuid4().hex + "-oida-capture-last-window-s.wav")
-        write_capture(selected, output, max_seconds=seconds)
+        write_capture(selected, output, max_seconds=seconds, before_write=before_write)
         _prune_capture_temp_files()
         segment = audio_segment_from_path(output, source=source_for_path(output, source_type=session.source_type, label=session.source_label, device_id=session.device_id), privacy_mode="ephemeral", ephemeral=True)
         return dict(session_id=session_id, path=str(output), raw_audio_policy="temp", segment=to_dict(segment),
@@ -420,7 +425,13 @@ def _prune_capture_temp_files(keep: int = CAPTURE_LAST_KEEP) -> None:
             pass
 
 
-def write_capture(chunks: list[dict[str, Any]], output_path: str | Path, *, max_seconds: float) -> Path:
+def write_capture(
+    chunks: list[dict[str, Any]],
+    output_path: str | Path,
+    *,
+    max_seconds: float,
+    before_write: Callable[[float], None] | None = None,
+) -> Path:
     audio_items: list[AudioData] = []
     target_sr: int | None = None
     target_channels: int | None = None
@@ -445,6 +456,8 @@ def write_capture(chunks: list[dict[str, Any]], output_path: str | Path, *, max_
     max_frames = max(1, int(round(max_seconds * target_sr)))
     if samples.shape[0] > max_frames:
         samples = samples[-max_frames:]
+    if before_write:
+        before_write(samples.shape[0] / target_sr)
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
     sf.write(output, samples, target_sr)

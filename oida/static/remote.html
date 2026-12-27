@@ -85,22 +85,15 @@
 </head>
 <body>
   <h1>oída · remote ear</h1>
-  <p class="sub">wherever you are, whenever you listen — the sound and its listening file land on the server</p>
+  <p class="sub">The connected owner may keep this recording and session. For private capture use the Oída Mac app.</p>
 
   <div class="panel">
     <div class="row" style="justify-content: space-between">
       <div class="seg" id="direction">
-        <button data-dir="past" class="active">⟲ past</button>
-        <button data-dir="future">future ⟳</button>
+        <button data-dir="past">⟲ past</button>
+        <button data-dir="future" class="active">future ⟳</button>
       </div>
-      <select id="preset">
-        <option value="basic" selected>General</option>
-        <option value="field">Field</option>
-        <option value="signal">Signal</option>
-        <option value="music">Music</option>
-        <option value="voice">Voice</option>
-        <option value="deep">Deep</option>
-      </select>
+      <select id="preset" aria-label="Listening preset" disabled></select>
     </div>
     <div class="chips" id="seconds" style="margin-top: 10px">
       <button data-s="10">10s</button>
@@ -112,13 +105,17 @@
   </div>
 
   <div class="listen-wrap">
-    <button id="listen">listen</button>
+    <label class="opt"><input type="checkbox" id="capture-consent" autocomplete="off" /><span id="consent-text">Allow this microphone capture and upload</span></label>
+    <button id="listen" disabled>listen</button>
+    <button id="disarm" hidden>Stop and discard buffer</button>
     <div id="meter"><i></i></div>
     <div class="status" id="status">the ear is quiet</div>
   </div>
 
   <div class="panel">
-    <label class="opt"><input type="checkbox" id="use-location" checked /> attach my location (GPS, stays in your store)</label>
+    <label class="opt"><input type="checkbox" id="use-location" autocomplete="off" /> Attach location once</label>
+    <label class="opt"><input type="checkbox" id="remember" autocomplete="off" /> Save this listening to Akousmata</label>
+    <p class="note">The owner may keep the upload and session even if you skip Akousmata. Use the Mac app for private capture.</p>
     <details style="margin-top: 8px">
       <summary>notes · tags · place</summary>
       <div style="display: grid; gap: 8px; margin-top: 8px">
@@ -139,8 +136,9 @@
     <div id="history-body"></div>
   </div>
 
-  <p class="note">past mode keeps only the last N seconds in memory on this phone and forgets the rest as it goes; nothing leaves the device until you trigger a listen. served by your own oída daemon over your private network.</p>
+  <p class="note">Past holds the selected window in phone memory. Audio leaves this device only when you confirm and trigger a capture.</p>
 
-  <script src="static/remote.js"></script>
+  <script src="static/owner.js?v=31"></script>
+  <script src="static/remote.js?v=31"></script>
 </body>
 </html>

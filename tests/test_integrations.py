@@ -62,6 +62,9 @@ class IntegrationAssetTests(unittest.TestCase):
         self.assertIn("oida_listening_identity", contents[0])
         self.assertIn("Never fabricate", contents[0])
         self.assertIn("oida_prepare_turn", contents[0])
+        for field in ("expected_document_sha256", "selectable_modes", "audio_model",
+                      "focus_question", "response_mode", 'evidence_level="none"'):
+            self.assertIn(field, contents[0])
 
     def test_all_local_host_integrations_are_exposed(self) -> None:
         self.assertEqual(
@@ -245,7 +248,8 @@ class MountedMCPConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch(
                 "oida.mcp_server.get_json",
-                return_value={"filename": "LISTENING.md", "active": False},
+                return_value={"filename": "LISTENING.md", "active": False, "truncated": False,
+                              "sha256": "a" * 64, "document_sha256": "b" * 64},
             ) as get,
             patch(
                 "oida.mcp_server.put_json",
@@ -254,16 +258,18 @@ class MountedMCPConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         ):
             read = await oida_listening_identity()
             saved = await oida_listening_identity(
-                action="set", text="Listen like a guest."
+                action="set", text="Listen like a guest.", expected_document_sha256=read["document_sha256"]
             )
 
         self.assertFalse(read["active"])
         self.assertTrue(saved["active"])
-        get.assert_called_once_with(server_url(), "/listening")
+        self.assertEqual(get.call_count, 2)
+        get.assert_called_with(server_url(), "/listening")
         put.assert_called_once_with(
             server_url(),
             "/listening",
-            {"text": "Listen like a guest."},
+            {"text": "Listen like a guest.", "expected_sha256": "a" * 64,
+             "expected_document_sha256": "b" * 64},
         )
 
     async def test_listening_identity_status_does_not_disclose_text_or_local_path(

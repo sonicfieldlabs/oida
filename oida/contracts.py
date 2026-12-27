@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from oida.dsp import inspect_path
 
-SourceType = Literal["live_input", "system_output", "file", "buffer", "generated", "external_stream"]
+SourceType = Literal["daw_bus", "live_input", "system_output", "file", "buffer", "generated", "external_stream"]
 AudioFormat = Literal["pcm_f32", "pcm_i16", "wav", "flac", "mp3", "other"]
 PrivacyMode = Literal["ephemeral", "session", "saved", "incognito"]
 RawAudioPolicy = Literal["not_stored", "temp", "saved", "external_ref"]

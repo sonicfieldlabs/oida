@@ -476,20 +476,48 @@ def listening_provenance_for_report(
             limitations=["Metadata does not prove source identity."],
         )
     has_model = bool(report.get("host_observations")) or any(
-        _has_content(report.get(key)) for key in ("caption", "events", "speech", "music")
+        _has_content(report.get(key))
+        for key in ("caption", "events", "speech", "music")
     )
     if has_model:
-        model_id = str(host.get("model") or engine.get("model") or "undeclared-model")
-        provider = str(host.get("provider") or host.get("id") or engine.get("daemon") or "oida")
-        add_source(
-            "source-model",
-            "model",
-            f"{provider} model observation",
-            disclosure_status="partial",
-            provider=provider,
-            model_id=model_id,
-            limitations=blind_spots,
+        from harness.claim_mapper import model_label
+
+        receipts = [
+            row
+            for row in (engine.get("pass_provenance") or [])
+            if isinstance(row, dict)
+        ]
+        # A report may merge many chunks on a single deployment or use
+        # different providers for different passes. Do not substitute its first
+        # engine for every contributor. Host declarations remain separate.
+        deployments = dict.fromkeys(
+            (
+                str(row.get("provider") or "undeclared-provider"),
+                model_label(row["model"]),
+            )
+            for row in receipts
+            if row.get("model")
+            and row.get("model") != "dsp-only"
+            and row.get("dispatch_status", "accepted") == "accepted"
         )
+        if host_supplied or not receipts:
+            model_id = model_label(
+                host.get("model") or engine.get("model") or "undeclared-model"
+            )
+            provider = str(
+                host.get("provider") or host.get("id") or engine.get("daemon") or "oida"
+            )
+            deployments = {(provider, model_id): None}
+        for n, (provider, model_id) in enumerate(deployments, start=1):
+            add_source(
+                "source-model" if n == 1 else f"source-model-{n}",
+                "model",
+                f"{provider} model observation",
+                disclosure_status="partial",
+                provider=provider,
+                model_id=model_id,
+                limitations=blind_spots,
+            )
     if transcript.get("present"):
         add_source(
             "source-transcript",

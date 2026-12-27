@@ -68,13 +68,22 @@ class DeliveryClient:
                 source_label="Visitor-authorized session; no publication or training",
             ),
         )
-        if result.get("contract") != "oida/gateway/v0.6" or result.get("akousma_id"):
+        if (result.get("contract") != "oida/gateway/v0.6" or result.get("akousma_id")
+                or result.get("trace_id") or result.get("memory_status") == "saved"):
             raise ValueError("Unsupported response or unexpected permanent retention")
+        event = result.get("listening_event")
+        outcome = result.get("outcome") or ("listened" if event else "unknown")
+        if result.get("status") != "complete" or not (
+            (outcome == "refused" and event is None) or
+            (outcome == "listened" and isinstance(event, dict) and event.get("id"))
+        ):
+            raise ValueError("Invalid delivery acknowledgement")
         # Receipt linkage only; reports/transcripts/source paths never leave the owner.
         return dict(
             owner_operation_id=operation_id,
-            owner_event_id=result.get("listening_event", {}).get("id"),
-            outcome=result.get("status", "unknown"),
+            owner_event_id=(event or {}).get("id"),
+            outcome=outcome,
+            status=result["status"],
             retained=False,
             publication="not_requested",
             result_access="Session processing acknowledged; raw reports remain with the owner",

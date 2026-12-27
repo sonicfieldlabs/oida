@@ -15,7 +15,7 @@ struct MenuBarView: View {
 
             Button(store.isListening ? "Listening…" : (store.isProcessing ? "Operating listening…" : "Listen now")) {
                 store.showFloatingListener()
-                Task { await store.listenNow() }
+                store.listenNow()
             }
             .disabled(store.isListenBusy || !store.daemonOnline)
 
@@ -45,10 +45,12 @@ struct MenuBarView: View {
             }
             .disabled(!store.daemonOnline)
 
+            DAWListenerToggle().environmentObject(store)
+
             Button("Start Daemon") {
                 Task { await store.startDaemon() }
             }
-            .disabled(store.daemonOnline || store.isStartingDaemon)
+            .disabled(!store.canStartDaemon || store.isStartingDaemon)
 
             Button("Stop Managed Daemon") {
                 Task { await store.stopManagedDaemon() }
@@ -74,5 +76,15 @@ struct MenuBarView: View {
         if store.nativeSystemAudioActive { return "speaker.wave.2.circle" }
         if !store.daemonOnline { return "exclamationmark.triangle" }
         return "waveform"
+    }
+}
+
+struct DAWListenerToggle: View {
+    @EnvironmentObject private var store: ShellStore
+
+    var body: some View {
+        Toggle("Enable DAW listener on next daemon launch", isOn: store.dawEnabledByEnvironment ? .constant(true) : $store.enableDAW)
+            .disabled(store.dawEnabledByEnvironment)
+            .help("Applies to the next daemon started by this app. Local socket \(store.dawSocket)")
     }
 }

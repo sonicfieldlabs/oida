@@ -15,6 +15,7 @@ from __future__ import annotations
 from typing import Any
 
 from harness.akouo.command import build_harness_output
+from oida.retention import may_retain
 from oida.accountable import listening_context_for_report, refusal_outcome
 from oida.akouo_skills import akouo_manifest, route_preset
 from oida.contracts import (
@@ -147,6 +148,7 @@ def decision_first_refusal(
     covenant_engine: Any,
     remember: bool,
     gate: str = "input",
+    refusal_category: str | None = None,
     session_id: str | None = None,
 ) -> dict[str, Any]:
     """Complete and optionally retain a refusal without inventing perception."""
@@ -167,6 +169,19 @@ def decision_first_refusal(
         covenant=covenant,
         remember_requested=remember,
     )
+    if refusal_category:
+        # Keep the wire schema and the persisted decision receipt identical.
+        unavailable = refusal_category == "detector_unavailable"
+        outcome["receipt"].update(
+            result=refusal_category,
+            recovery="Restore local speech screening and submit a new bounded WAV."
+            if unavailable else "Submit a new speech-free excerpt.",
+        )
+        outcome["honest_absences"][0].update(
+            kind="unavailable" if unavailable else "withheld",
+            note="Local screening could not clear the input. No speech finding was made."
+            if unavailable else "Local screening indicated speech. The input was withheld.",
+        )
     memory_refusal = covenant_engine.forbids_retention("memory")
     if remember and memory_refusal:
         outcome["memory"] = {
@@ -223,6 +238,7 @@ def decision_first_refusal(
         "perception_path": perception_path,
         "status": "complete",
         "outcome": "refused",
+        **({"refusal_category": refusal_category} if refusal_category else {}),
         "route_outcome": outcome,
         "decision_record": record,
         "listening_event": None,
@@ -379,7 +395,7 @@ def harness_host_perception(
                 source_type=source_type,
                 refusal=str(refusal),
                 covenant_engine=covenant_engine,
-                remember=remember,
+                remember=remember and may_retain(privacy_mode, covenant_engine),
                 session_id=str(host.get("session_id") or "") or None,
             )
         if covenant_engine.forbids_retention("raw-audio"):

@@ -350,13 +350,19 @@ def _single_resident_music_caption(engine: MossEngine, selected: list[str]) -> b
         current = current.engine
     if hasattr(current, "local_engine") and hasattr(current, "settings_store"):
         try:
+            from oida.reasoning.audio_selection import selected_audio_model
             from oida.reasoning.contracts import ModelRole
 
-            configured = current.settings_store.load()
-            fast_provider = configured.roles[ModelRole.FAST_PERCEPTION].provider_id
-            music_provider = configured.roles[ModelRole.MUSIC_ANALYSIS].provider_id
-            if fast_provider != "oida_moss" or music_provider != "oida_moss":
-                return False
+            selection = selected_audio_model()
+            if selection is not None:
+                if selection.provider_id != "oida_moss":
+                    return False
+            else:
+                configured = current.settings_store.load()
+                fast_provider = configured.roles[ModelRole.FAST_PERCEPTION].provider_id
+                music_provider = configured.roles[ModelRole.MUSIC_ANALYSIS].provider_id
+                if fast_provider != "oida_moss" or music_provider != "oida_moss":
+                    return False
         except Exception:
             return False
         current = current.local_engine
@@ -382,18 +388,33 @@ def _caption_settings_for_report(engine: MossEngine, selected: list[str]) -> Gen
     )
 
 
-def prepare_report_bindings(engine: MossEngine, path: str, passes, source: dict,
-                            max_duration_s: float) -> dict:
-    """Prepare bounded whole-source inputs without loading models or inference."""
-    from oida.input_binding import unknown_binding
-    recipes = {"transcribe": "transcribe_sentence", "caption": "caption_dense",
-               "events": "events", "speech": "speech", "music": "music"}
+def report_pass_kinds(engine: MossEngine, passes) -> dict[str, str]:
+    """Map the actual report recipes to model kinds, including residency overrides."""
+    recipes = {
+        "transcribe": "transcribe_sentence",
+        "caption": "caption_dense",
+        "events": "events",
+        "speech": "speech",
+        "music": "music",
+    }
     selected = _normalize_passes(passes)
     caption_override = _caption_settings_for_report(engine, selected)
-    kinds = dict.fromkeys(
-        (caption_override.model_kind if name == "caption" and caption_override is not None else get_recipe(recipes[name]).settings.model_kind)
+    return {
+        name: (
+            caption_override
+            if name == "caption" and caption_override is not None
+            else get_recipe(recipes[name]).settings
+        ).model_kind
         for name in selected
-    )
+    }
+
+
+def prepare_report_bindings(
+    engine: MossEngine, path: str, passes, source: dict, max_duration_s: float
+) -> dict:
+    """Prepare bounded whole-source inputs without loading models or inference."""
+    from oida.input_binding import unknown_binding
+    kinds = dict.fromkeys(report_pass_kinds(engine, passes).values())
     if float(source["durationSeconds"]) > max_duration_s:
         return {kind: unknown_binding("Chunked input preparation is not supported by this preflight") for kind in kinds}
     return {kind: engine.prepare_input_binding(path, kind) for kind in kinds}

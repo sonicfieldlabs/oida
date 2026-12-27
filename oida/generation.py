@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from oida.retention import may_retain
 from oida.config import data_dir
 from oida.contracts import new_id, now_iso
 from oida.privacy import redact_event_audio_for_policy
@@ -30,13 +31,16 @@ class GenerationStore:
         adapter: str = "prompt_only",
         duration_s: float | None = None,
         generate: bool = False,
+        allow_retention: bool = True,
     ) -> dict[str, Any]:
         if not isinstance(event, dict) or not event.get("id"):
             raise ValueError("generation prompt requires a listening event")
         created_at = now_iso()
-        raw_audio_policy = str(event.get("raw_audio_policy") or "external_ref")
+        raw_audio_policy = event.get("raw_audio_policy")
+        if raw_audio_policy not in ("temp", "external_ref", "saved", "not_stored"):
+            raise ValueError("A listening with explicit raw audio policy is required")
         stored_event = redact_event_audio_for_policy(event, raw_audio_policy)
-        persistent = event.get("privacy_mode") != "incognito"
+        persistent = allow_retention and may_retain(event.get("privacy_mode"), None)
         prompt_text = str(prompt).strip() if prompt else _prompt_from_event(event, intent=intent, duration_s=duration_s)
         negative_text = str(negative_prompt).strip() if negative_prompt else _negative_prompt_from_event(event)
         record = {

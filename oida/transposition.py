@@ -23,6 +23,7 @@ from oida.claim_lifecycle import utc_now
 
 class TranspositionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    consent_granted: bool = False
     operation_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,80}$")
     path: str
     source_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
@@ -416,7 +417,7 @@ def transposition_router(root, operations, journal, preflight):
     def execute(req):
         if req.permission != "granted":
             raise HTTPException(423, "explicit derivative permission required")
-        preflight("file", None, None, req.remember)
+        preflight("file", None, None, req.remember, req.consent_granted)
         path = Path(req.path).expanduser().resolve()
         if not path.is_file() or path.stat().st_size > 32 * 1024 * 1024:
             raise ValueError("local source unavailable or exceeds 32 MiB")
@@ -438,7 +439,7 @@ def transposition_router(root, operations, journal, preflight):
                 )
             samples = source.read(dtype="float64", always_2d=True)
             rate = source.samplerate
-        preflight("file", len(samples) / rate, None, req.remember)
+        preflight("file", len(samples) / rate, None, req.remember, req.consent_granted)
         started_at = utc_now()
         output, out_rate, recipe, parameters = process(samples, rate, req)
         destination = root / "transpositions"
@@ -476,7 +477,7 @@ def transposition_router(root, operations, journal, preflight):
                 if req.remember
                 else (None, None)
             )
-            preflight("file", len(samples) / rate, None, req.remember)
+            preflight("file", len(samples) / rate, None, req.remember, req.consent_granted)
             checkpoint(seal=True)
             if final.exists():
                 raise ValueError(

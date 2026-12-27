@@ -26,6 +26,7 @@ class SpectrumRequest(BaseModel):
     end_s: float = Field(gt=0, le=60)
     permission: str = Field(pattern="^granted$")
     permission_ref: str = Field(min_length=1, max_length=256)
+    consent_granted: bool = False
     evidence_class: str = Field(
         default="capture_unverified",
         pattern="^(synthetic_declared|capture_unverified)$",
@@ -251,7 +252,7 @@ def sector_router(operations, journal, preflight, module):
     router = APIRouter()
 
     def execute(req):
-        preflight("file", req.end_s - req.start_s, None, req.remember)
+        preflight("file", req.end_s - req.start_s, None, req.remember, req.consent_granted)
         measured = measure(req)
         source, representation, measurement = material(req, measured)
         validate = validator(module)
@@ -358,7 +359,7 @@ def sector_router(operations, journal, preflight, module):
         errors = next_record_errors(result)
         if errors:
             raise ValueError("; ".join(errors))
-        preflight("file", req.end_s - req.start_s, None, req.remember)
+        preflight("file", measured["duration"], None, req.remember, req.consent_granted)
         checkpoint(seal=True)
         identifier = None
         if req.remember:

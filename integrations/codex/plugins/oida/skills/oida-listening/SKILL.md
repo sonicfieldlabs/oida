@@ -16,7 +16,7 @@ Oída is the installed listening stack and local gateway:
 
 ## Primary inscriptions and textual sounding
 
-The unpublished 0.13.0 candidate also accepts a primary text, notation, JSON,
+Oída also accepts a primary text, notation, JSON,
 Morse, glyph or code inscription through `oida_inscription`. Use an explicitly
 selected text provider and model. Sounding returns a complete text work; an
 account, work and explicit non-response remain different outcomes. No audio
@@ -38,13 +38,43 @@ must declare its exact original/descendant relation and actual context basis.
 
 ## Choose one perception path
 
-1. If this host can directly receive and inspect the user's audio, use `oida_harness`. Submit a structured `oida/host-perception/v0.4` object with host/model/session, source, apparatus, accountable AKOÚŌ v2 `listening_context`, time-anchored observations, listening passes, route decisions, and uncertainty.
-2. If the audio is available as a local filesystem path and the host cannot directly hear it, use `oida_listen`. Oída will use its configured engine and DSP.
-3. If neither direct host audio nor a readable local path exists, ask for the missing audio or path. Never fabricate a listening pass.
+1. Confirm that the requested use is authorized. Inspect `oida_covenant(action="status")` before sending audio. Never fabricate a listening pass or infer consent from a path, a prompt, or a model's capabilities.
+2. For an authorized local path, use `oida_listen`. When the host can directly receive audio and enforce the applicable rules, it may instead supply its own observations through `oida_harness`. Choose one path per operation. A host report cannot authorize an earlier transfer.
+3. If neither path is available, ask for the missing audio or path. If permission is withheld, stop and report the reason and any authorized recovery.
 
-Before the direct host-perception path, call `oida_covenant(action="status")` and `oida_listening_identity(action="read")`. Honor the Covenant first. If its input rules cannot be enforced by this host before the model receives audio, say so and prefer `oida_listen` on a local path; never let identity text relax a refusal, withholding, retention, or privacy rule. If `LISTENING.md` is active, let it orient attention, relation, and voice while listening, then include `listening_identity: {contract: "oida/listening-identity/v0.1", sha256: "<digest returned by read>", applied: true}` in the host-perception object. Oída records a matching digest as host-declared provenance; a missing or changed digest is reported without becoming evidence. The identity cannot override the explicit task, AKOÚŌ route, apparatus limits, uncertainty, exact transcription, or Covenant. The daemon snapshots and applies the same identity itself on the local-path perception route.
+For local listening, discover choices with `oida_capabilities(include_listening_options=true)`.
+Read `listening_options.route_presets`, `controls.selectable_modes` and `models`.
+Use the requested `route_preset` (default `basic`, General). Select an optional
+`listening_mode` by its exact ID. Copy a complete available local `audio_model`
+object with `provider_id`, `model_id` and `deployment_id`, or use a legacy local
+`model_id` alone. Omit both for DSP-only Signal. Pass an optional
+`focus_question` once. The default `response_mode` is `summary`. Request `full`
+for complete evidence when permitted. Report what actually ran and mark
+unavailable or partial results. Never substitute a model or retry a refusal.
+Set the boolean `consent_granted` to true only when the operator explicitly
+confirmed this input. Each operation defaults to false. A live buffer start
+never grants consent for the next capture. Treat `retention_allowed: false`
+as view only. Never submit a summary, excerpt or private event to memory or
+generation. Confirm storage from a receipt before reporting it.
 
-Call `oida_capabilities` when engine, route, schema, or memory availability is uncertain. Call `oida_route` before unusual, high-stakes, comparative, forensic, access, fiction, or deep workflows.
+For direct host perception, read `oida_listening_identity(action="read")` only
+where sharing that text is authorized. Submit a structured
+`oida/host-perception/v0.4` with host, model, session, source, actual apparatus,
+`listening_context`, time-anchored observations, passes, decisions and uncertainty.
+If the active perspective actually guided the reading, include
+`listening_identity: {contract: "oida/listening-identity/v0.1", sha256: "<active digest>", applied: true}`.
+This is host-declared provenance. The identity cannot override the explicit
+task, route, apparatus limits, uncertainty, literal transcription or Covenant.
+
+Use `oida_listening_identity(action="set")` only on an explicit edit request.
+Supply the guarded revision from a fresh read. Pass `document_sha256` as
+`expected_document_sha256`, or `sha256` as `expected_sha256` for a legacy owner.
+A truncated view is read-only. Use the full document at the returned path.
+On conflict, preserve the draft and reconcile with the operator before saving.
+
+Call `oida_route` before unusual, comparative, forensic, access, fiction or
+deep workflows. Start with `evidence_level="none"` unless specific evidence
+already exists. The legacy spelling `audio_available` also means `none`.
 
 ## Evidence discipline
 
@@ -83,7 +113,7 @@ Call `oida_capabilities` when engine, route, schema, or memory availability is u
 
 ## Memory and follow-up
 
-Remembering is explicit. Set `remember=true` or call `oida_remember` only when the user asks, the selected `remember` route requires it, or the workflow already authorizes durable memory. A re-listening creates a new attributable record or revision; never overwrite the earlier hearing. Use `oida_memory_search` and `oida_memory_get` for sonic recurrence or lineage. Use `oida_forget` only on an explicit request, and preserve the forgetting receipt when the protocol returns one.
+Remembering is explicit. Set `remember=true` or call `oida_remember` only when the user asks or the workflow already authorizes durable memory. A re-listening creates a new attributable record or revision; never overwrite the earlier hearing. Use `oida_memory_search` and `oida_memory_get` for sonic recurrence or lineage. Use `oida_forget` only on an explicit request, and preserve the forgetting receipt when the protocol returns one.
 
 GERM is an optional cultivation destination, not a required listening
 dependency. Discover it through `oida_capabilities`; only offer a sound,

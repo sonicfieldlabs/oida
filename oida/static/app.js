@@ -5,13 +5,16 @@
 
 const state = {
   source: "system",
-  direction: "past",
+  direction: "future",
   preset: "basic",
   customMode: false,
-  musicIDEnabled: localStorage.getItem("oida.music-id") === "on",
+  musicIDEnabled: false,
   theme: localStorage.getItem("oida.theme") === "dark" ? "dark" : "light",
   tagFilters: new Set(),
   presets: [],
+  audioModels: new Map(),
+  listeningModes: [],
+  warming: null,
   skills: [],
   selectedSkills: new Set(),
   presetSkillIds: [],
@@ -27,11 +30,10 @@ const state = {
   engineSignature: null,
   phase: "idle", // idle | waiting/capturing | processing/analyzing | result | failed
   recorder: null,
+  captureScope: new AbortController(),
   recordedChunks: [],
   recordTimer: null,
   recordStopTimer: null,
-  captureHintTimer: null,
-  captureRequestId: null,
   abortController: null,
   wikiToken: 0,
   sonicfieldAvailable: false,
@@ -40,6 +42,7 @@ const state = {
   monitor: null, // {stream, ctx, analyser, raf, peak}
   diagnostics: [],
   nativeEventId: null,
+  privateReadingId: null,
   nativeSettingsRequestID: 0,
   nativeListenHotkey: "",
   nativeSummonHotkey: "",
@@ -54,9 +57,10 @@ const state = {
   reasoningLoaded: false,
   reasoningBusy: false,
   listeningIdentity: null,
-  listeningIdentityLoaded: false,
   listeningIdentityDirty: false,
-  listeningIdentityLoadedSha: null,
+  listeningIdentityBusy: false,
+  listeningIdentityConflict: false,
+  listeningIdentityError: "",
   conversationEvent: null,
   conversationId: null,
   conversationTurns: [],
@@ -74,6 +78,16 @@ const ui = {
   listenLabel: el("listenLabel"),
   listenStatus: el("listenStatus"),
   captureSeconds: el("captureSeconds"),
+  captureConsent: el("captureConsent"),
+  captureConsentLabel: el("captureConsentLabel"),
+  captureConsentText: el("captureConsentText"),
+  captureNotice: el("captureNotice"),
+  audioModel: el("audioModel"),
+  listeningMode: el("listeningMode"),
+  loadSelection: el("loadSelection"),
+  selectionNote: el("selectionNote"),
+  focusToggle: el("focusToggle"),
+  focusQuestion: el("focusQuestion"),
   systemPanel: el("systemPanel"),
   micPanel: el("micPanel"),
   micDevice: el("micDevice"),
@@ -121,6 +135,7 @@ const ui = {
   listeningIdentityNote: el("listeningIdentityNote"),
   listeningIdentityCount: el("listeningIdentityCount"),
   listeningIdentitySave: el("listeningIdentitySave"),
+  listeningIdentityReload: el("listeningIdentityReload"),
   reasoningStatus: el("reasoningStatus"),
   reasoningResources: el("reasoningResources"),
   reasoningRefresh: el("reasoningRefresh"),
@@ -217,10 +232,23 @@ function escapeHtml(value) {
   return String(value ?? "").replace(/[&<>"']/g, (char) => HTML_ESCAPES[char]);
 }
 
+const ownerSession = createOwnerSession(() => {
+  agentListening.reset();
+  state.captureScope.abort();
+  state.abortController?.abort();
+  state.conversationAbort?.abort();
+  stopMonitor();
+  state.recorder?.stream?.getTracks().forEach((track) => track.stop());
+  clearListenInputs();
+  renderListeningIdentity();
+  setListenStatus(OWNER_CHANGED, "error");
+});
+const agentListening = setupAgentListening(ownerSession);
+
 async function fetchJson(url, options) {
   let response;
   try {
-    response = await fetch(url, options);
+    response = await ownerSession.request(url, options);
   } catch (error) {
     logActivity(`${options?.method || "GET"} ${url} — ${error.message}`, "error");
     throw error;
@@ -235,6 +263,7 @@ async function fetchJson(url, options) {
       }
     } catch (_) { /* keep status */ }
     const error = new Error(detail);
+    error.status = response.status;
     logActivity(`${options?.method || "GET"} ${url} — ${response.status} ${detail}`, "error");
     throw error;
   }
@@ -345,7 +374,9 @@ function musicResultLead(event) {
 
 function resultSummaryText(event) {
   const aggregate = event?.aggregate || {};
-  return [musicResultLead(event), aggregate.short_summary || aggregate.detailed_summary || ""]
+  const summary = [aggregate.short_summary, aggregate.detailed_summary, event?.reading, aggregate]
+    .find(value => typeof value === "string" && value.trim());
+  return [musicResultLead(event), summary]
     .filter(Boolean)
     .join(" ");
 }
@@ -547,12 +578,16 @@ function openSettingsPage(sectionId = null) {
     ui.settingsContent?.scrollTo({ top: 0 });
     setActiveSettingsSection("settings-system");
   }
-  requestAnimationFrame(() => ui.settingsClose?.focus());
+  requestAnimationFrame(() => (sectionId === "settings-listening" ? ui.listeningIdentityText : ui.settingsClose)?.focus({ preventScroll: true }));
 }
 
 function closeSettingsPage() {
   if (!ui.settingsPage || ui.settingsPage.hidden) return;
+  agentListening.reset();
   ui.settingsPage.hidden = true;
+  if (window.location.hash === "#settings-listening") {
+    window.history.replaceState(null, "", window.location.pathname + window.location.search);
+  }
   document.body.classList.remove("settings-open");
   workspaceShell?.removeAttribute("aria-hidden");
   if (workspaceShell) workspaceShell.inert = false;
@@ -560,6 +595,11 @@ function closeSettingsPage() {
   syncNativeHotkeyFields();
   ui.configButton?.focus();
 }
+
+function followListeningHash() {
+  if (window.location.hash === "#settings-listening") openSettingsPage("settings-listening");
+}
+window.addEventListener("hashchange", followListeningHash);
 
 // Callable from both the native shell and the dashboard. Settings replaces the
 // workspace; smaller auxiliary surfaces continue to use scoped dialogs.
@@ -672,6 +712,7 @@ ui.resetInterface?.addEventListener("click", () => {
 });
 
 function nativeSelectionMessage(action = "sync") {
+  const selection = action === "listen" ? takeListenSelection(state.source) : null;
   return {
     action,
     source: state.source,
@@ -680,14 +721,21 @@ function nativeSelectionMessage(action = "sync") {
     seconds: Number(ui.captureSeconds.value) || 10,
     custom: state.customMode,
     skills: state.customMode ? [...state.selectedSkills] : null,
-    musicId: state.musicIDEnabled,
     appearance: state.theme,
     sessionName: state.currentSessionName || null,
+    ...(selection ? {
+      musicId: selection.song_id,
+      consentGranted: selection.consent_granted,
+      focusQuestion: selection.focus_question || "",
+      listeningMode: selection.listening_mode || null,
+      audioModel: selection.audio_model || null,
+      modelId: selection.model_id || null,
+    } : {}),
   };
 }
 
 window.oidaNativeState = (nativeState) => {
-  if (!nativeState || typeof nativeState !== "object") return;
+  if (!nativeState || typeof nativeState !== "object" || ownerSession.changed) return;
   if (nativeState.source) applySourceSelection(nativeState.source, false);
   if (nativeState.direction) applyDirectionSelection(nativeState.direction, false);
   if (nativeState.preset && nativeState.preset !== state.preset) {
@@ -701,10 +749,6 @@ window.oidaNativeState = (nativeState) => {
   } else if (nativeState.customMode === false && state.customMode) {
     state.customMode = false;
     applyPresetSkills();
-  }
-  if (typeof nativeState.musicIDEnabled === "boolean") {
-    state.musicIDEnabled = nativeState.musicIDEnabled;
-    localStorage.setItem("oida.music-id", state.musicIDEnabled ? "on" : "off");
   }
   if (nativeState.appearance) applyTheme(nativeState.appearance, false);
   if (typeof nativeState.listenHotkey === "string") state.nativeListenHotkey = nativeState.listenHotkey;
@@ -736,7 +780,7 @@ window.oidaNativeState = (nativeState) => {
   // follows it while no in-page flow (mic recording, path/upload analyze)
   // owns the UI — same rule the SSE handlers apply.
   if (!localFlowOwnsUi()) {
-    setPhase(nativeState.phase || "idle");
+    setPhase(["result", "failed"].includes(nativeState.phase) ? "idle" : (nativeState.phase || "idle"));
     const remaining = Number(nativeState.secondsRemaining);
     const status = nativeState.phase === "capturing" && Number.isFinite(remaining)
       ? `Hearing · ${Math.max(0, Math.ceil(remaining))}s`
@@ -750,9 +794,10 @@ window.oidaNativeState = (nativeState) => {
   (nativeState.logs || []).forEach((line) => {
     if (!state.diagnostics.some((entry) => entry.message === line)) logActivity(line);
   });
-  if (nativeState.eventId && nativeState.eventId !== state.nativeEventId) {
-    state.nativeEventId = nativeState.eventId;
-    refreshHistory({ selectLatest: true });
+  const reading = nativeState.latestReading;
+  if (reading?.id && reading.id !== state.nativeEventId) {
+    state.nativeEventId = reading.id;
+    renderPrivateReading(reading);
   }
 };
 
@@ -764,8 +809,18 @@ document.querySelectorAll("button[data-shell]:not(.drop-item)").forEach((button)
 /* ─────────────────────────────── SSE ────────────────────────────── */
 
 function connectStream() {
+  if (ownerSession.changed) return;
   const stream = new EventSource("/events/stream");
+  let verified = false;
+  stream.onopen = async () => {
+    try { await ownerSession.check(); verified = true; }
+    catch {
+      stream.close();
+      if (!ownerSession.changed) setTimeout(connectStream, 5000);
+    }
+  };
   stream.onerror = () => {
+    verified = false;
     // EventSource retries transient drops itself, but gives up for good on an
     // HTTP error response; recreate it so a daemon restart resyncs the page.
     if (stream.readyState === EventSource.CLOSED) {
@@ -774,43 +829,35 @@ function connectStream() {
     }
   };
   stream.onmessage = (message) => {
+    if (ownerSession.changed) { stream.close(); return; }
+    if (!verified) return;
     let payload = null;
     try { payload = JSON.parse(message.data); } catch (_) { return; }
     const data = payload.data || {};
+    // Native listens are scoped to this web view. Global activity belongs only in the history rail.
+    if (window.__oidaNative && /^(capture_|listen_|session_changed)/.test(payload.type)) {
+      if (["listen_completed", "session_changed"].includes(payload.type)) refreshHistory({ listOnly: true });
+      return;
+    }
     if (payload.type !== "engine") logActivity(`Event: ${payload.type}`);
     switch (payload.type) {
       case "engine":
         renderEngine(data);
         break;
-      case "capture_requested":
-        break;
-      case "capture_claimed":
-        clearCaptureHint();
-        if (localFlowOwnsUi()) break;
-        setPhase("capturing");
-        state.direction = data.direction || state.direction;
-        setListenStatus(`Hearing ${data.direction === "future" ? "forward" : "from the buffer"} · ${Math.round(data.seconds || 10)}s`, "active");
-        updateListenProgress(0, `Hearing · ${Math.round(data.seconds || 10)}s`);
-        break;
-      case "capture_cancelled":
-        clearCaptureHint();
-        if (["waiting", "capturing"].includes(state.phase)) {
-          setPhase("idle");
-          setListenStatus("Capture cancelled.", "");
-        }
-        break;
       case "listen_started":
-        clearCaptureHint();
         if (localFlowOwnsUi()) break;
         setPhase("processing");
         setListenStatus("Operating listening…", "active");
         updateListenProgress(1, "Operating listening…");
         break;
       case "listen_completed":
-        clearCaptureHint();
         if (localFlowOwnsUi()) break;
         setPhase("idle");
         setListenStatus("Done.", "");
+        if (data.listening_event && (data.retention_allowed === false || !canRetainEvent(data.listening_event))) {
+          renderPrivateReading(data.listening_event, data.retention_allowed === false);
+          break;
+        }
         // The local fetch path already rendered this event with its full response.
         if (data.listening_event && data.listening_event.id !== state.lastEventId) {
           renderEvent(data.listening_event, null);
@@ -818,7 +865,6 @@ function connectStream() {
         refreshHistory({ eventId: data.listening_event?.id || state.lastEventId });
         break;
       case "listen_failed":
-        clearCaptureHint();
         if (localFlowOwnsUi()) break;
         setPhase("idle");
         setListenStatus(data.detail || "Listen failed.", "error");
@@ -875,8 +921,6 @@ const PRESET_ICONS = {
   custom: ICON('<path d="M5 8h14M5 16h14"/><circle cx="9" cy="8" r="2"/><circle cx="15" cy="16" r="2"/>'),
 };
 
-const VISIBLE_MODE_IDS = ["basic", "field", "signal", "music", "voice", "deep"];
-
 const PASS_LABELS = {
   transcribe: "transcript",
   events: "event timeline",
@@ -891,24 +935,171 @@ function presetTooltip(preset) {
   return `${preset.description || ""}\n${passLine}\nSkills: ${(preset.skill_ids || []).join(", ")}`;
 }
 
+function localModel(model) {
+  if (model.capability?.usage?.execution === "external") return false;
+  return model.audio_model ? ["oida_moss", "local_audio"].includes(model.audio_model.provider_id) : model.installed === true;
+}
+
+function selectedModel() {
+  return state.preset === "signal" ? null : state.audioModels.get(ui.audioModel.value);
+}
+
+function updateListeningOptions() {
+  const model = selectedModel();
+  const dspOnly = state.preset === "signal";
+  if (dspOnly) ui.audioModel.value = "";
+  const preset = state.presets.find(item => item.id === state.preset);
+  const roles = [...new Set(Object.values(preset?.pass_roles || {}))];
+  const canWarm = model?.audio_model?.provider_id === "oida_moss" && model.available &&
+    model.installed && !model.loaded;
+  ui.audioModel.disabled = dspOnly || !state.audioModels.size || Boolean(state.warming);
+  ui.loadSelection.hidden = !canWarm && !state.warming;
+  ui.loadSelection.textContent = state.warming ? "Cancel load" : "Load";
+  ui.selectionNote.textContent = state.warming ? "Loading local model…"
+    : dspOnly ? "DSP only · no audio model"
+    : model ? [model.loaded ? "Loaded" : model.installed ? "Installed" : "Available",
+        ...(model.capability?.controls?.operations || [])].join(" · ")
+    : "Uses the owner’s model assignments";
+  if (!dspOnly && !state.warming && !state.customMode && roles.length > 1) {
+    ui.selectionNote.textContent += ` · May need multiple models for ${roles.join(", ")}`;
+  }
+}
+
+function populateListeningOptions(options) {
+  const modes = options.controls?.selectable_modes;
+  if (!Array.isArray(modes) || !Array.isArray(options.route_presets) || !Array.isArray(options.models)) {
+    throw new Error("The owner did not provide listening options.");
+  }
+  // Memory and agent-native routes require separate actions and grants.
+  state.presets = options.route_presets.filter((preset) =>
+    preset.enabled_by_default !== false && !["remember", "recall", "agent-native"].includes(preset.id));
+  state.listeningModes = modes;
+  ui.listeningMode.replaceChildren(new Option("Preset modes", ""));
+  for (const mode of modes) ui.listeningMode.appendChild(new Option(mode.replaceAll("-", " "), mode));
+  ui.listeningMode.disabled = !modes.length;
+  ui.audioModel.replaceChildren(new Option("Owner defaults", ""));
+  state.audioModels.clear();
+  for (const model of options.models) {
+    const key = model.audio_model?.deployment_id || model.id;
+    if (!key || state.audioModels.has(key)) continue;
+    const local = localModel(model);
+    const selectable = local && model.available === true;
+    const status = !local ? "External · unavailable here" : !selectable ? "Unavailable"
+      : model.loaded ? "Loaded" : model.installed ? "Installed" : "Available";
+    const option = new Option(`${model.name || model.id} · ${status}`, key);
+    option.disabled = !selectable;
+    option.title = model.unavailable_reason || model.description || "";
+    ui.audioModel.appendChild(option);
+    state.audioModels.set(key, model);
+  }
+  updateListeningOptions();
+}
+
 async function loadManifest() {
   try {
-    const manifest = await fetchJson("/akouo/skills");
-    const byId = new Map((manifest.route_presets || []).map((preset) => [preset.id, preset]));
-    state.presets = VISIBLE_MODE_IDS.map((id) => byId.get(id)).filter(Boolean);
-    state.skills = manifest.skills || [];
-    if (!state.presets.some((preset) => preset.id === state.preset)) state.preset = state.presets[0]?.id || "basic";
+    const [options, manifest] = await Promise.all([
+      fetchJson("/listening/options"), fetchJson("/akouo/skills").catch(() => null),
+    ]);
+    populateListeningOptions(options);
+    state.skills = manifest?.skills || [];
     if (!state.customMode || !state.selectedSkills.size) applyPresetSkills();
     renderPresets();
     renderSkills();
-  } catch (_) {
+  } catch (error) {
     ui.modeMenu.innerHTML = `<span class="empty-note">Presets unavailable.</span>`;
+    ui.selectionNote.textContent = error.message;
   }
+}
+
+ui.audioModel.addEventListener("change", updateListeningOptions);
+ui.loadSelection.addEventListener("click", async () => {
+  if (state.warming) {
+    try {
+      const cancelled = await post(`/operations/${state.warming}/cancel`);
+      if (state.warming) ui.selectionNote.textContent = cancelled.cancel_requested ? "Cancellation requested" : "Unable to cancel";
+    } catch (error) { setListenStatus(error.message, "error"); }
+    return;
+  }
+  const model = selectedModel();
+  if (model?.audio_model?.provider_id !== "oida_moss" || !model.installed ||
+      !model.available || !localModel(model) || model.loaded) return;
+  state.warming = crypto.randomUUID();
+  updateListeningOptions();
+  try {
+    const receipt = await post("/engine/warm-selection", {
+      audio_model: model.audio_model, operation_id: state.warming,
+    });
+    if (receipt.status !== "ready" || receipt.model_id !== model.audio_model.model_id ||
+        (receipt.deployment_id && receipt.deployment_id !== model.audio_model.deployment_id) ||
+        (receipt.operation_id && receipt.operation_id !== state.warming)) {
+      throw new Error("The owner did not confirm this exact model.");
+    }
+    model.loaded = true;
+    const choice = Array.from(ui.audioModel.options).find(option => option.value === model.audio_model.deployment_id);
+    if (choice) choice.textContent = `${model.name || model.id} · Loaded`;
+    setListenStatus(`Ready · ${receipt.model_id}`, "");
+  } catch (error) {
+    setListenStatus(`Load failed. ${error.message}`, "error");
+  } finally {
+    state.warming = null;
+    updateListeningOptions();
+  }
+});
+
+function toggleFocus(open) {
+  ui.focusQuestion.hidden = !open;
+  ui.focusToggle.textContent = open ? "− Question" : "+ Question";
+  ui.focusToggle.setAttribute("aria-expanded", String(open));
+  if (open) ui.focusQuestion.focus();
+  else ui.focusQuestion.value = "";
+}
+
+function clearListenInputs() {
+  toggleFocus(false);
+  ui.captureConsent.checked = false;
+  if (state.musicIDEnabled) {
+    state.musicIDEnabled = false;
+    updateModeButton();
+  }
+}
+
+ui.focusToggle.addEventListener("click", () => toggleFocus(ui.focusQuestion.hidden));
+ui.focusQuestion.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") toggleFocus(false);
+});
+
+// Take a single snapshot at the gesture. Recording and upload can finish much later.
+function takeListenSelection(source) {
+  if (ownerSession.changed || !ownerSession.current) throw new Error("Connect to the intended Oída owner before listening.");
+  if (state.warming) throw new Error("Wait for the model to load or cancel it.");
+  if (!state.presets.some((preset) => preset.id === state.preset)) throw new Error("Select an available preset.");
+  const mode = ui.listeningMode.value;
+  if (mode && !state.listeningModes.includes(mode)) throw new Error("Choose an available listening mode.");
+  const model = selectedModel();
+  if (state.preset !== "signal" && ui.audioModel.value && (!model?.available || !localModel(model))) {
+    throw new Error("Choose an available local model.");
+  }
+  const question = ui.focusQuestion.hidden ? "" : ui.focusQuestion.value.trim();
+  if (Array.from(question).length > 4096) throw new Error("Use up to 4096 characters for this question.");
+  const capture = source === "system" || source === "mic";
+  if (capture && !ui.captureConsent.checked) throw new Error("Allow this capture before listening.");
+  const selection = {
+    route_preset: state.preset,
+    enabled_skill_ids: selectedSkillIds(),
+    song_id: !window.__oidaNative && state.preset === "music" && !state.customMode && state.musicIDEnabled,
+    consent_granted: (source === "path" ? "file" : source) === state.source && ui.captureConsent.checked === true,
+  };
+  if (mode) selection.listening_mode = mode;
+  if (question) selection.focus_question = question;
+  if (model?.audio_model) selection.audio_model = model.audio_model;
+  else if (model) selection.model_id = model.id;
+  clearListenInputs();
+  return selection;
 }
 
 function applyPresetSkills() {
   const preset = state.presets.find((item) => item.id === state.preset);
-  state.presetSkillIds = preset ? [...preset.skill_ids] : [];
+  state.presetSkillIds = [...(preset?.skill_ids || [])];
   state.selectedSkills = new Set(state.presetSkillIds);
   updateSkillNote();
 }
@@ -941,7 +1132,7 @@ function renderPresets() {
   custom.title = "Choose an individual set of listening skills.";
   custom.addEventListener("click", () => {
     if (!state.customMode) {
-      state.preset = "deep";
+      if (state.presets.some((preset) => preset.id === "deep")) state.preset = "deep";
       applyPresetSkills();
     }
     state.customMode = true;
@@ -952,15 +1143,17 @@ function renderPresets() {
     if (window.__oidaNative) shellAction(nativeSelectionMessage("sync"));
     window.oidaOpenPanel("skill");
   });
-  ui.modeMenu.appendChild(custom);
+  if (state.skills.length) ui.modeMenu.appendChild(custom);
   updateModeButton();
 }
 
 function updateModeButton() {
+  updateListeningOptions();
   const preset = state.presets.find((item) => item.id === state.preset);
   ui.modeIcon.innerHTML = state.customMode ? PRESET_ICONS.custom : (PRESET_ICONS[state.preset] || MODE_ICONS.basic);
   ui.modeName.textContent = state.customMode ? "Custom" : (preset ? preset.name : (state.preset === "basic" ? "General" : state.preset || "General"));
-  const showMusicID = state.preset === "music" && !state.customMode;
+  const showMusicID = !window.__oidaNative && state.preset === "music" && !state.customMode;
+  if (!showMusicID) state.musicIDEnabled = false;
   ui.musicIdToggle.hidden = !showMusicID;
   ui.musicIdToggle.classList.toggle("on", state.musicIDEnabled);
   ui.musicIdToggle.setAttribute("aria-pressed", state.musicIDEnabled ? "true" : "false");
@@ -1136,10 +1329,8 @@ function selectedSkillIds() {
 
 ui.musicIdToggle.addEventListener("click", () => {
   state.musicIDEnabled = !state.musicIDEnabled;
-  localStorage.setItem("oida.music-id", state.musicIDEnabled ? "on" : "off");
   updateModeButton();
-  setListenStatus(`Music ID ${state.musicIDEnabled ? "on" : "off"}.`, "");
-  if (window.__oidaNative) shellAction(nativeSelectionMessage("sync"));
+  setListenStatus(state.musicIDEnabled ? "ShazamIO recognition requested for the next listen only." : "Music ID off.", "");
 });
 
 /* ─────────────────────────── source panels ──────────────────────── */
@@ -1173,7 +1364,15 @@ function applySourceSelection(source, notifyNative = true) {
   const button = document.querySelector(`.source[data-source="${source}"]`);
   if (!button) return;
   markRadioSelection([...document.querySelectorAll(".source")], (other) => other === button);
+  if (source !== state.source) clearListenInputs();
   state.source = source;
+  const standalone = !window.__oidaNative;
+  ui.captureConsentLabel.hidden = standalone && source === "system";
+  ui.captureConsentText.textContent = source === "file" ? "I have consent for this file" : "Allow this capture once";
+  ui.captureNotice.hidden = !standalone || source === "file";
+  ui.captureNotice.textContent = source === "system"
+    ? "Private system capture is unavailable in this browser. Use the Oída Mac app."
+    : "Browser microphones record the next window. The owner may keep the upload and session. For private capture use the Mac app.";
   ui.systemPanel.hidden = source !== "system";
   ui.micPanel.hidden = source !== "mic";
   ui.filePanel.hidden = source !== "file";
@@ -1233,8 +1432,12 @@ window.addEventListener("resize", () => {
 radioKeyNav(document.querySelector(".sources"), ".source");
 
 function applyDirectionSelection(direction, notifyNative = true) {
-  state.direction = direction === "future" ? "future" : "past";
+  const next = window.__oidaNative && direction === "past" ? "past" : "future";
+  if (state.direction !== next) ui.captureConsent.checked = false;
+  state.direction = next;
   document.querySelectorAll(".direction-button").forEach((button) => {
+    button.disabled = !window.__oidaNative && button.dataset.direction === "past";
+    if (button.disabled) button.title = "Past capture requires an armed input in the Mac app.";
     const active = button.dataset.direction === state.direction;
     button.classList.toggle("active", active);
     button.setAttribute("aria-checked", active ? "true" : "false");
@@ -1250,6 +1453,7 @@ document.querySelectorAll(".direction-button").forEach((button) => {
 });
 
 ui.captureSeconds.addEventListener("change", () => {
+  ui.captureConsent.checked = false;
   if (window.__oidaNative) shellAction(nativeSelectionMessage("sync"));
 });
 
@@ -1276,6 +1480,7 @@ async function refreshMicDevices(requestPermission) {
 }
 
 ui.micDevice.addEventListener("change", () => {
+  ui.captureConsent.checked = false;
   if (state.monitor) {
     stopMonitor();
     startMonitor();
@@ -1283,10 +1488,16 @@ ui.micDevice.addEventListener("change", () => {
 });
 
 async function startMonitor() {
+  let stream, ctx;
+  const {signal} = state.captureScope;
+  if (ui.micMonitor.disabled) return;
+  ui.micMonitor.disabled = true;
   try {
+    signal.throwIfAborted();
     const constraints = { audio: ui.micDevice.value ? { deviceId: { exact: ui.micDevice.value } } : true };
-    const stream = await navigator.mediaDevices.getUserMedia(constraints);
-    const ctx = new AudioContext();
+    stream = await navigator.mediaDevices.getUserMedia(constraints);
+    signal.throwIfAborted();
+    ctx = new AudioContext();
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 1024;
     ctx.createMediaStreamSource(stream).connect(analyser);
@@ -1315,7 +1526,11 @@ async function startMonitor() {
     ui.micMonitor.classList.add("on");
     if (!state.micDevices.length) refreshMicDevices(false);
   } catch (error) {
+    stream?.getTracks().forEach((track) => track.stop());
+    ctx?.close().catch(() => {});
     setListenStatus(`Monitor: ${error.message}`, "error");
+  } finally {
+    ui.micMonitor.disabled = false;
   }
 }
 
@@ -1336,101 +1551,58 @@ ui.micMonitor.addEventListener("click", () => (state.monitor ? stopMonitor() : s
 
 /* ──────────────────────────── listening ─────────────────────────── */
 
-ui.listenButton.addEventListener("click", () => {
+ui.listenButton.addEventListener("click", async () => {
   if (["waiting", "recording", "capturing"].includes(state.phase)) return stopListening();
   if (["analyzing", "processing"].includes(state.phase)) return;
-  if (window.__oidaNative) {
-    setPhase("capturing");
-    const seconds = Number(ui.captureSeconds.value) || 10;
-    const status = state.source === "file" ? "Choose an audio file" : `Hearing · ${Math.round(seconds)}s`;
-    setListenStatus(status, "active");
-    updateListenProgress(0, status);
-    shellAction(nativeSelectionMessage("listen"));
-    return;
-  }
-  if (state.source === "system") return listenSystem();
-  if (state.source === "mic") return listenMic();
-  ui.fileInput.click();
-});
-
-ui.browseFile.addEventListener("click", () => {
-  if (state.phase !== "idle") return;
-  ui.fileInput.click();
-});
-
-async function stopListening() {
-  if (window.__oidaNative) {
-    shellAction(nativeSelectionMessage("stop"));
-    setPhase("idle");
-    setListenStatus("Stopped.", "");
-    return;
-  }
-  if (["recording", "capturing"].includes(state.phase) && state.recorder) {
-    if (state.recorder && state.recorder.state === "recording") state.recorder.stop();
-    return;
-  }
-  if (state.phase === "waiting") {
-    clearCaptureHint();
-    try {
-      await post("/background/capture-request/cancel", state.captureRequestId ? { id: state.captureRequestId } : {});
-    } catch (_) { /* already gone */ }
-    state.captureRequestId = null;
-    setPhase("idle");
-    setListenStatus("Capture cancelled.", "");
-    return;
-  }
-  if (state.phase === "analyzing") {
-    state.abortController?.abort();
-    state.abortController = null;
-    setPhase("idle");
-    setListenStatus("Stopped waiting — the daemon finishes in the background; the result lands in Sessions.", "");
-  }
-}
-
-async function listenSystem() {
-  const seconds = Number(ui.captureSeconds.value) || 10;
-  setPhase("waiting");
-  setListenStatus("Asking the oída app to capture system audio…", "active");
+  const { signal } = state.captureScope;
   try {
-    const response = await post("/background/capture-request", {
-      seconds,
-      route_preset: state.preset,
-      direction: state.direction,
-      source: "system",
-      enabled_skill_ids: selectedSkillIds(),
-      song_id: state.preset === "music" && !state.customMode && state.musicIDEnabled,
-    });
-    state.captureRequestId = response.capture_request?.id || null;
-    clearCaptureHint();
-    // If nothing claims the request, check with the daemon before declaring
-    // failure — the claim can happen while this page's SSE is down.
-    state.captureHintTimer = setTimeout(async () => {
-      state.captureHintTimer = null;
-      if (state.phase !== "waiting") return;
-      try {
-        const status = await fetchJson("/background/status");
-        if (!status.state?.capture_request) {
-          // The request disappeared before its 30 s TTL, so the native shell
-          // claimed it even if this page missed the SSE notification.
-          setPhase("capturing");
-          setListenStatus(`Capturing ${Math.round(seconds)} s of system audio…`, "active");
-          return;
-        }
-      } catch (_) { /* daemon unreachable; fall through to the hint */ }
-      if (state.phase !== "waiting") return;
-      setPhase("idle");
-      setListenStatus("No capture yet — open the oída mac app (system audio is captured through it).", "error");
-    }, 15000);
+    signal.throwIfAborted();
+    if (window.__oidaNative) {
+      const message = nativeSelectionMessage("listen");
+      // Past must freeze at the gesture. The shell independently verifies
+      // its pinned owner before submitting that snapshot.
+      if (message.direction !== "past" || message.source === "file") {
+        setPhase("processing");
+        await ownerSession.check();
+        signal.throwIfAborted();
+      }
+      setPhase("capturing");
+      const status = state.source === "file" ? "Choose an audio file" : `Hearing · ${Math.round(message.seconds)}s`;
+      setListenStatus(status, "active");
+      updateListenProgress(0, status);
+      shellAction(message);
+      return;
+    }
+    // Queued private system captures have no result channel to a standalone tab.
+    if (state.source === "system") throw new Error(ui.captureNotice.textContent);
+    if (state.source === "mic") {
+      const selection = takeListenSelection("mic");
+      setPhase("processing");
+      await ownerSession.check();
+      signal.throwIfAborted();
+      return listenMic(selection, signal);
+    }
+    ui.fileInput.click();
   } catch (error) {
     setPhase("idle");
     setListenStatus(error.message, "error");
   }
-}
+});
 
-function clearCaptureHint() {
-  if (state.captureHintTimer) {
-    clearTimeout(state.captureHintTimer);
-    state.captureHintTimer = null;
+ui.browseFile.addEventListener("click", () => {
+  if (window.__oidaNative) {
+    ui.sourceModal.close();
+    ui.listenButton.click();
+  } else if (state.phase === "idle") ui.fileInput.click();
+});
+
+function stopListening() {
+  if (window.__oidaNative) {
+    shellAction(nativeSelectionMessage("stop"));
+    setPhase("idle");
+    setListenStatus("Stopped.", "");
+  } else if (state.recorder?.state === "recording") {
+    state.recorder.stop();
   }
 }
 
@@ -1445,7 +1617,7 @@ function stopRecordTimer() {
   }
 }
 
-async function listenMic() {
+async function listenMic(selection, signal) {
   let stream = null;
   try {
     const captureSeconds = Number(ui.captureSeconds.value) || 10;
@@ -1453,6 +1625,8 @@ async function listenMic() {
     const deviceLabel = ui.micDevice.selectedOptions[0]?.textContent || "default input";
     const constraints = { audio: ui.micDevice.value ? { deviceId: { exact: ui.micDevice.value } } : true };
     stream = await navigator.mediaDevices.getUserMedia(constraints);
+    signal.throwIfAborted();
+    if (ownerSession.changed) throw new Error(OWNER_CHANGED);
     const recorder = new MediaRecorder(stream);
     state.recorder = recorder;
     state.recordedChunks = [];
@@ -1463,6 +1637,8 @@ async function listenMic() {
       const mime = recorder.mimeType || "audio/webm";
       const extension = mime.includes("mp4") ? "m4a" : mime.includes("ogg") ? "ogg" : "webm";
       const blob = new Blob(state.recordedChunks, { type: mime });
+      state.recordedChunks = [];
+      if (ownerSession.changed || state.recorder !== recorder) return;
       state.recorder = null;
       setPhase("processing");
       setListenStatus("Operating listening…", "active");
@@ -1474,7 +1650,7 @@ async function listenMic() {
           "mic",
           `Microphone · ${deviceLabel}`,
           deviceId,
-          { direction: state.direction, seconds: captureSeconds, trigger: "dashboard-microphone" }
+          { direction: "future", seconds: captureSeconds, trigger: "dashboard-microphone", selection }
         );
       } catch (error) {
         setPhase("idle");
@@ -1484,10 +1660,7 @@ async function listenMic() {
     recorder.start();
     setPhase("capturing", "Stop");
     const startedAt = Date.now();
-    const directionNote = state.direction === "past"
-      ? "Browser input has no armed history; capturing the next bounded window"
-      : "Recording the future window";
-    setListenStatus(`${directionNote} · ${Math.round(captureSeconds)}s`, "active");
+    setListenStatus(`Recording the next ${Math.round(captureSeconds)}s`, "active");
     updateListenProgress(0, `Hearing · ${Math.round(captureSeconds)}s`);
     stopRecordTimer();
     state.recordTimer = setInterval(() => {
@@ -1509,18 +1682,20 @@ async function listenMic() {
   }
 }
 
-async function uploadBlob(blob, filename, signal) {
+async function uploadBlob(blob, filename, signal, consentGranted) {
   const form = new FormData();
   form.append("file", blob, filename);
+  form.append("consent_granted", consentGranted === true ? "true" : "false");
   return fetchJson("/upload", { method: "POST", body: form, signal });
 }
 
 async function uploadAndAnalyze(blob, filename, sourceKind, sourceLabel, deviceId, analysisOptions = {}) {
+  const selection = analysisOptions.selection || takeListenSelection(sourceKind);
   const controller = new AbortController();
   state.abortController = controller;
   try {
-    const upload = await uploadBlob(blob, filename, controller.signal);
-    await analyzePath(upload.path, sourceKind, { controller, sourceLabel, deviceId, ...analysisOptions });
+    const upload = await uploadBlob(blob, filename, controller.signal, selection.consent_granted);
+    await analyzePath(upload.path, sourceKind, { controller, sourceLabel, deviceId, ...analysisOptions, selection });
   } finally {
     if (state.abortController === controller) state.abortController = null;
   }
@@ -1540,12 +1715,17 @@ ui.fileInput.addEventListener("change", async () => {
     if (error.name !== "AbortError") setListenStatus(error.message, "error");
   }
 });
+ui.fileInput.addEventListener("cancel", clearListenInputs);
 
 ["dragover", "dragleave", "drop"].forEach((kind) => {
   ui.resultCard.addEventListener(kind, (event) => {
     event.preventDefault();
     ui.resultCard.classList.toggle("dragover", kind === "dragover");
     if (kind !== "drop") return;
+    if (window.__oidaNative) {
+      setListenStatus("Choose File and press Listen for a private reading.", "error");
+      return;
+    }
     const file = event.dataTransfer?.files?.[0];
     if (!file) return;
     if (state.phase !== "idle") {
@@ -1574,9 +1754,8 @@ ui.analyzePath.addEventListener("click", () => {
 });
 
 async function analyzePath(path, sourceKind, options = {}) {
-  setListenStatus(`Listening (${state.preset})…`, "active");
-  const body = { path, route_preset: state.preset };
-  body.song_id = state.preset === "music" && !state.customMode && state.musicIDEnabled;
+  const body = { path, ...(options.selection || takeListenSelection(sourceKind)) };
+  setListenStatus(`Listening (${body.route_preset})…`, "active");
   if (sourceKind === "mic") {
     body.source_type = "live_input";
     body.source_label = options.sourceLabel || "Microphone recording";
@@ -1589,14 +1768,25 @@ async function analyzePath(path, sourceKind, options = {}) {
     body.capture_seconds = Number(options.seconds) || Number(ui.captureSeconds.value) || 10;
     body.capture_trigger = options.trigger || "dashboard";
   }
-  const skills = selectedSkillIds();
-  if (skills) body.enabled_skill_ids = skills;
   const controller = options.controller || new AbortController();
   state.abortController = controller;
   try {
+    if (window.__oidaNative) {
+      body.privacy_mode = "incognito";
+      body.raw_audio_policy = "not_stored";
+    }
     const result = await post("/listen-event", body, { signal: controller.signal });
     setPhase("idle");
-    setListenStatus("Done.", "");
+    if (result.outcome === "refused" || !result.listening_event?.aggregate) {
+      const { decisions, receipt } = result.route_outcome || {};
+      const reason = decisions?.[0]?.reason || (result.outcome === "refused" ? "Listening refused." : "No reading returned.");
+      setListenStatus([reason, receipt?.recovery].filter(Boolean).join(" "), "error");
+      return;
+    }
+    setListenStatus(result.outcome === "partial" ? "Partial reading." : "Done.", "");
+    if (window.__oidaNative || result.retention_allowed === false || !canRetainEvent(result.listening_event)) {
+      return renderPrivateReading(result.listening_event, window.__oidaNative || result.retention_allowed === false);
+    }
     renderEvent(result.listening_event, result);
     refreshHistory();
   } finally {
@@ -1712,6 +1902,7 @@ function selectEvent(event, fullResponse = null, options = {}) {
 }
 
 function renderSession(session, selectedEventId = null, fullResponse = null, options = {}) {
+  state.privateReadingId = null;
   if (!session) {
     state.currentSessionId = null;
     state.lastEvent = null;
@@ -1854,6 +2045,7 @@ function resultActions(event, session) {
     items.push(["sound", "Generate derived sound"], ["prompt", "Convert listening to prompt"]);
   }
   for (const [action, label] of items) {
+    if (["remember", "human-listening", "sound", "prompt"].includes(action) && !canRetainEvent(event)) continue;
     const item = document.createElement("button");
     item.className = "drop-item";
     item.dataset.action = action;
@@ -1965,6 +2157,23 @@ function beginResultTitleEdit(button, event, session) {
   input.select();
 }
 
+function renderPrivateReading(event, isPrivate = true) {
+  showListeningView();
+  // Keep the wrapper's decision attached even when a full event arrived inside it.
+  event = { ...event, retention_allowed: false };
+  state.privateReadingId = event.id;
+  state.currentSessionId = null;
+  state.currentSessionName = "";
+  ui.sessionTitle.textContent = isPrivate ? "Private reading" : "Reading preview";
+  // A native summary has no writable session, memory handle or rename target.
+  ui.resultEntries.innerHTML = `<article class="result-entry selected">
+    <div class="result-entry-head"><h2>${escapeHtml(event.aggregate?.title || "Listening result")}</h2></div>
+    <p class="result-summary">${escapeHtml(resultSummaryText(event) || "No inline reading returned.")}</p>
+    <span class="settings-note">${isPrivate ? "Private · outside session history" : "Preview · view only"}</span>
+  </article>`;
+  selectEvent(event);
+}
+
 function renderEvent(event, fullResponse) {
   if (!event) return;
   showListeningView();
@@ -1987,6 +2196,38 @@ function renderEvent(event, fullResponse) {
 }
 
 // Group the event's claims into the tabbed sections shown under the reading.
+function listeningReceipt(event) {
+  const facts = [];
+  const add = (label, value) => {
+    if (typeof value === "string" && value) facts.push(`<li><strong>${escapeHtml(label)}</strong> <span>${escapeHtml(value)}</span></li>`);
+  };
+  const plan = event.listening_plan;
+  add("Requested preset", plan?.requested_preset);
+  add("Resolved preset", plan?.resolved_preset);
+  add("Requested mode", plan?.requested_mode);
+  if (Array.isArray(plan?.modes)) {
+    for (const mode of plan.modes) add(mode, plan.mode_status?.[mode] || "Planned");
+  }
+  for (const [pass, status] of Object.entries(plan?.pass_status || {})) {
+    add([pass, plan.pass_roles?.[pass]].filter(Boolean).join(" · "), status);
+  }
+  const describe = model => [model?.provider_id, model?.model_id, model?.deployment_id].filter(Boolean).join(" · ");
+  if (Array.isArray(event.pass_provenance)) {
+    for (const pass of event.pass_provenance) {
+      const label = pass?.role || "Model";
+      add(`${label} requested`, describe(pass?.requested_audio_model));
+      add(`${label} actual`, describe(pass?.actual_audio_model));
+    }
+  }
+  if (Array.isArray(event.apparatus?.model_ids)) add("Reported models", event.apparatus.model_ids.join(", "));
+  const identity = event.listening_identity;
+  if (identity?.application) add("LISTENING.md", [identity.application, identity.sha256?.slice(0, 12)].filter(Boolean).join(" · "));
+  add("Privacy", event.privacy_mode);
+  add("Raw audio", event.raw_audio_policy);
+  if (event.omitted || event.representation === "bounded_excerpt") add("Scope", "Excerpt · some details omitted");
+  return facts;
+}
+
 function buildResultGroups(event) {
   const aggregate = event.aggregate || {};
   const claims = event.routes?.[0]?.structured?.claim_summary || {};
@@ -1998,8 +2239,8 @@ function buildResultGroups(event) {
       .map((it) => `<li>${withConf ? conf(it.confidence) : ""}<span>${escapeHtml(it.statement)}</span></li>`)
       .join("")}</ul></div>`;
 
-  const summaryPrefix = (aggregate.short_summary || "").slice(0, 60);
-  const hypotheses = (aggregate.hypotheses || []).filter(
+  const summaryPrefix = typeof aggregate.short_summary === "string" ? aggregate.short_summary.slice(0, 60) : "";
+  const hypotheses = (Array.isArray(aggregate.hypotheses) ? aggregate.hypotheses : []).filter(
     (h) => !summaryPrefix || !String(h.statement || "").startsWith(summaryPrefix)
   );
   if (hypotheses.length) groups.push({ key: "hypotheses", label: "Hypotheses", count: hypotheses.length, html: claimList(hypotheses.slice(0, 8), true) });
@@ -2040,6 +2281,9 @@ function buildResultGroups(event) {
       .join("");
     groups.push({ key: "related", label: "Related", count: memoryMatches.length, html: `<div class="block related-list"><ul>${items}</ul></div>` });
   }
+  const receipt = listeningReceipt(event);
+  if (receipt.length) groups.push({key: "receipt", label: "Listening details", count: receipt.length,
+    html: `<div class="block"><ul>${receipt.join("")}</ul></div>`});
   return groups;
 }
 
@@ -2241,19 +2485,27 @@ function drawSpectrogram(spectrogram, targetCanvas = null) {
 
 /* ─────────────────────────── result actions ─────────────────────── */
 
+function canRetainEvent(event) {
+  return Boolean(event?.id && !event.representation && event.retention_allowed !== false &&
+    ["session", "ephemeral", "saved"].includes(event.privacy_mode) &&
+    ["not_stored", "temp", "external_ref", "saved"].includes(event.raw_audio_policy) &&
+    ["listening_context", "listening_provenance", "source", "segment", "aggregate"].every(
+      key => event[key] && typeof event[key] === "object" && !Array.isArray(event[key])
+    ) && Array.isArray(event.routes));
+}
+
 async function rememberReading(event, trigger = null) {
-  if (!event) return;
+  if (!canRetainEvent(event)) return setListenStatus("A complete, retainable reading is required.", "error");
   if (trigger) trigger.disabled = true;
   try {
     const result = await post("/memory/remember", { event, tags: [state.preset] });
-    if (result.trace?.id) {
-      event.memory = {
-        ...(event.memory || {}),
-        saved_trace_id: result.trace.id,
-        akousma_id: result.akousma_id || event.memory?.akousma_id,
-      };
-      if (trigger) trigger.textContent = "Remembered";
-    }
+    if (result.retention_allowed === false || !result.trace?.id) throw new Error("No saved trace confirmed.");
+    event.memory = {
+      ...(event.memory || {}),
+      saved_trace_id: result.trace.id,
+      akousma_id: result.akousma_id || event.memory?.akousma_id,
+    };
+    if (trigger) trigger.textContent = "Remembered";
     setListenStatus("Listening result remembered.", "");
     refreshMemory();
   } catch (error) {
@@ -2263,7 +2515,7 @@ async function rememberReading(event, trigger = null) {
 }
 
 async function addHumanListening(event) {
-  if (!event) return;
+  if (!canRetainEvent(event)) return setListenStatus("A complete, retainable reading is required.", "error");
   const note = window.prompt("Add your separate listening account. A note is not automatically a heard claim.");
   if (!note?.trim()) return;
   const machineId = event.memory?.akousma_id;
@@ -2277,6 +2529,9 @@ async function addHumanListening(event) {
         user_notes: note.trim(),
         tags: [state.preset],
       });
+  if (result.retention_allowed === false || !result.human_akousma_id) {
+    return setListenStatus(result.human_error || "No saved human account confirmed.", "error");
+  }
   event.memory = {
     ...(event.memory || {}),
     saved_trace_id: result.trace?.id || event.memory?.saved_trace_id,
@@ -2297,7 +2552,7 @@ function handleResultAction(action, event, session, trigger = null) {
       rememberReading(event, trigger);
       break;
     case "human-listening":
-      addHumanListening(event);
+      addHumanListening(event).catch(error => setListenStatus(`Memory: ${error.message}`, "error"));
       break;
     case "wiki":
       if (ui.wikiModal && typeof ui.wikiModal.showModal === "function" && !ui.wikiModal.open) ui.wikiModal.showModal();
@@ -2374,7 +2629,7 @@ function germPayload(mode, event, sessionId = null) {
 }
 
 async function germHandoff(mode, event = state.lastEvent, sessionId = null, options = {}) {
-  if (!event) return null;
+  if (!canRetainEvent(event)) return null;
   setGermNote(options.status || `Handing to germ (${mode})…`);
   try {
     const result = await post("/germ/handoff", germPayload(mode, event, sessionId));
@@ -2390,7 +2645,7 @@ async function germHandoff(mode, event = state.lastEvent, sessionId = null, opti
 }
 
 async function batchGermHandoff(session, mode) {
-  const events = (session.events || []).filter((event) => mode !== "sound" || segmentUri(event));
+  const events = (session.events || []).filter((event) => canRetainEvent(event) && (mode !== "sound" || segmentUri(event)));
   if (!events.length) {
     setListenStatus(mode === "sound" ? "No session results retain an audio reference." : "This session has no results.", "error");
     return;
@@ -2472,6 +2727,7 @@ async function refreshHistory(options = {}) {
     renderSessionList(ui.historyList, sessions, false);
     ui.archiveSection.hidden = archived.length === 0;
     renderSessionList(ui.archiveList, archived, true);
+    if (options.listOnly || (state.privateReadingId && !options.selectSessionId && !options.eventId)) return;
 
     const combined = [...sessions, ...archived];
     const targetEventId = options.eventId || (options.selectLatest ? state.nativeEventId : null) || state.lastEventId;
@@ -2652,6 +2908,7 @@ function listeningMenu(event, session) {
     actions.splice(-1, 0, ["sound", "Generate derived sound"], ["prompt", "Convert listening to prompt"]);
   }
   for (const [action, label] of actions) {
+    if (["remember", "human-listening", "sound", "prompt"].includes(action) && !canRetainEvent(event)) continue;
     const item = document.createElement("button");
     item.className = `drop-item${action === "delete" ? " destructive" : ""}`;
     item.dataset.action = action;
@@ -2989,74 +3246,115 @@ async function openAkousma(akousmaId) {
 
 /* ───────────────────── listening identity / LISTENING.md ─────────────── */
 
-function updateListeningIdentityCount() {
-  if (!ui.listeningIdentityText || !ui.listeningIdentityCount) return;
-  const maximum = Number(state.listeningIdentity?.max_characters) || 4000;
-  ui.listeningIdentityCount.textContent = `${ui.listeningIdentityText.value.length} / ${maximum}`;
+function identityRevision(data) {
+  return data?.document_sha256 ?? data?.sha256;
 }
 
-async function refreshListeningIdentity(force = false) {
-  if (!ui.listeningIdentityText) return;
+function validateIdentity(data) {
+  const digest = (value) => typeof value === "string" && /^[a-f0-9]{64}$/i.test(value);
+  if (typeof data?.text !== "string" || typeof data.truncated !== "boolean" ||
+      !digest(data.sha256) || !digest(identityRevision(data))) {
+    throw new Error("Incomplete LISTENING.md revision. Reload before editing.");
+  }
+  return data;
+}
+
+function renderListeningIdentity() {
+  const data = state.listeningIdentity;
+  const maximum = Number(data?.max_characters) || 4000;
+  // The owner counts Unicode code points. HTML maxlength counts UTF-16 units
+  // and would silently shorten a paste containing supplementary characters.
+  const length = Array.from(ui.listeningIdentityText.value).length;
+  const busy = state.listeningIdentityBusy;
+  const locked = ownerSession.changed || busy || !data || data.truncated || state.listeningIdentityConflict;
+  ui.listeningIdentityText.readOnly = Boolean(locked);
+  ui.listeningIdentityCount.textContent = `${length} / ${maximum}`;
+  ui.listeningIdentityText.setAttribute("aria-invalid", String(length > maximum));
+  ui.listeningIdentitySave.disabled = Boolean(locked || !state.listeningIdentityDirty || length > maximum);
+  ui.listeningIdentityReload.disabled = Boolean(busy || ownerSession.changed);
+  const path = data?.path || data?.filename || "LISTENING.md";
+  const owner = ownerSession.current?.workspace_id || "Standalone";
+  let note;
+  if (ownerSession.changed) note = OWNER_CHANGED;
+  else if (busy) note = busy === "save" ? "Saving LISTENING.md…" : "Loading LISTENING.md…";
+  else if (state.listeningIdentityConflict) note = "Document changed. Your draft is preserved. Copy it before reloading.";
+  else if (data?.truncated) note = "Read-only preview. Edit the complete file at the path below.";
+  else if (state.listeningIdentityError) note = state.listeningIdentityError;
+  else if (!data) note = "Reload LISTENING.md before editing.";
+  else if (length > maximum) note = "Over the limit. Shorten the draft to save.";
+  else if (state.listeningIdentityDirty) note = "Unsaved changes";
+  else note = data.active ? "Active" : "Empty · neutral default";
+  const revision = data ? ` · active revision ${data.sha256.slice(0, 12)}` : "";
+  ui.listeningIdentityNote.textContent = data ? `${note} · ${owner}${revision} · ${path}` : note;
+}
+
+function applyIdentity(data) {
+  state.listeningIdentity = validateIdentity(data);
+  ui.listeningIdentityText.value = data.text;
+  state.listeningIdentityDirty = false;
+  state.listeningIdentityConflict = false;
+}
+
+async function refreshListeningIdentity(discardDraft = false) {
+  if (state.listeningIdentityBusy || ownerSession.changed) return;
+  state.listeningIdentityBusy = "read";
+  state.listeningIdentityError = "";
+  renderListeningIdentity();
   try {
-    const data = await fetchJson("/listening");
-    state.listeningIdentity = data;
-    state.listeningIdentityLoaded = true;
-    const maximum = Number(data.max_characters) || 4000;
-    ui.listeningIdentityText.maxLength = maximum;
-    if (!state.listeningIdentityDirty || force) {
-      ui.listeningIdentityText.value = data.text || "";
-      state.listeningIdentityDirty = false;
-      state.listeningIdentityLoadedSha = data.sha256 || null;
-    }
-    updateListeningIdentityCount();
-    if (state.listeningIdentityDirty) {
-      ui.listeningIdentityNote.textContent = `Unsaved changes · ${data.path || data.filename || "LISTENING.md"}`;
-    } else if (data.truncated) {
-      ui.listeningIdentityNote.textContent = `File exceeds ${maximum} characters; only the bounded prefix is active · ${data.path}`;
-    } else {
-      ui.listeningIdentityNote.textContent = `${data.active ? "Active" : "Empty — neutral default"} · ${data.path || data.filename}`;
+    const data = validateIdentity(await fetchJson("/listening"));
+    if (!state.listeningIdentityDirty || discardDraft) {
+      applyIdentity(data);
+    } else if (data.truncated || identityRevision(data) !== identityRevision(state.listeningIdentity)) {
+      // Never move the optimistic save guard to a revision this draft did not start from.
+      state.listeningIdentityConflict = true;
     }
   } catch (error) {
-    ui.listeningIdentityNote.textContent = String(error.message || error);
-    logActivity(`LISTENING.md: ${error.message || error}`, "error");
+    state.listeningIdentityError = `Cannot load LISTENING.md. ${error.message}`;
+  } finally {
+    state.listeningIdentityBusy = false;
+    renderListeningIdentity();
   }
 }
 
 async function saveListeningIdentity() {
-  if (!ui.listeningIdentityText || !ui.listeningIdentitySave) return;
-  ui.listeningIdentitySave.disabled = true;
-  ui.listeningIdentityNote.textContent = "Saving LISTENING.md…";
+  renderListeningIdentity();
+  if (ui.listeningIdentitySave.disabled) return;
+  const { sha256, document_sha256 } = state.listeningIdentity;
+  state.listeningIdentityBusy = "save";
+  state.listeningIdentityError = "";
+  renderListeningIdentity();
   try {
     const data = await fetchJson("/listening", {
       method: "PUT",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         text: ui.listeningIdentityText.value,
-        expected_sha256: state.listeningIdentityLoadedSha,
+        expected_document_sha256: document_sha256,
+        expected_sha256: sha256,
       }),
     });
-    state.listeningIdentity = data;
-    state.listeningIdentityLoaded = true;
-    state.listeningIdentityDirty = false;
-    state.listeningIdentityLoadedSha = data.sha256 || null;
-    updateListeningIdentityCount();
-    ui.listeningIdentityNote.textContent = `${data.active ? "Active" : "Empty — neutral default"} · ${data.path || data.filename}`;
+    applyIdentity(data);
     logActivity("LISTENING.md saved");
   } catch (error) {
-    ui.listeningIdentityNote.textContent = `Save failed: ${error.message}`;
-    logActivity(`LISTENING.md: ${error.message}`, "error");
+    if (error.status === 409) state.listeningIdentityConflict = true;
+    state.listeningIdentityError = `Save failed. Draft preserved. ${error.message}`;
   } finally {
-    ui.listeningIdentitySave.disabled = false;
+    state.listeningIdentityBusy = false;
+    renderListeningIdentity();
   }
 }
 
-ui.listeningIdentityText?.addEventListener("input", () => {
+ui.listeningIdentityText.addEventListener("input", () => {
   state.listeningIdentityDirty = true;
-  updateListeningIdentityCount();
-  const path = state.listeningIdentity?.path || "LISTENING.md";
-  ui.listeningIdentityNote.textContent = `Unsaved changes · ${path}`;
+  state.listeningIdentityError = "";
+  renderListeningIdentity();
 });
-ui.listeningIdentitySave?.addEventListener("click", saveListeningIdentity);
+ui.listeningIdentitySave.addEventListener("click", saveListeningIdentity);
+ui.listeningIdentityReload.addEventListener("click", () => {
+  if (!state.listeningIdentityDirty || window.confirm("Discard this draft and reload LISTENING.md from the owner?")) {
+    refreshListeningIdentity(true);
+  }
+});
 
 /* ───────────────────────── rules (covenants underneath) ─────────────────
    The user-facing surface calls these Rules. The daemon keeps its covenant
@@ -4714,7 +5012,7 @@ async function responseErrorDetail(response) {
 }
 
 async function streamConversationAsk(payload, pendingTurn, signal) {
-  const response = await fetch("/conversation/ask/stream", {
+  const response = await ownerSession.request("/conversation/ask/stream", {
     method: "POST",
     headers: { "content-type": "application/json", accept: "text/event-stream" },
     body: JSON.stringify(payload),
@@ -4912,23 +5210,35 @@ for (const input of [ui.conversationTranscript, ui.conversationMemory, ui.conver
 
 /* ────────────────────────────── boot ────────────────────────────── */
 
+clearListenInputs();
+applySourceSelection(state.source, false);
+applyDirectionSelection(state.direction, false);
 refreshHealth().finally(() => {
   refreshHistory();
 });
 loadManifest();
 refreshMemory();
-refreshListeningIdentity();
+if (window.location.hash === "#settings-listening") followListeningHash();
+else refreshListeningIdentity();
 refreshCovenant();
 refreshMicDevices(false); // load input devices by default, no permission prompt
 connectStream();
 setInterval(refreshHealth, 20000);
 logActivity("Dashboard ready");
 window.addEventListener("pagehide", () => {
+  state.captureScope.abort();
+  state.abortController?.abort();
+  clearListenInputs();
   stopMonitor();
   stopRecordTimer();
   // A recording in flight must not leave the microphone hot after the page goes away.
   if (state.recorder) {
     state.recorder.stream?.getTracks().forEach((track) => track.stop());
     state.recorder = null;
+    state.recordedChunks = [];
+    setPhase("idle");
   }
+});
+window.addEventListener("pageshow", () => {
+  if (state.captureScope.signal.aborted && !ownerSession.changed) state.captureScope = new AbortController();
 });

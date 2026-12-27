@@ -3,18 +3,21 @@ import SwiftUI
 
 /// The floating listener: the listening-result box IS the window. The reading
 /// is always shown; a small reactive waveform sits in its corner while
-/// listening. Every control floats just outside the box and fades in on hover —
-/// listening mode at the top-left, close at the top-right, and the source
-/// switch, Listen, and control-center buttons in a row below.
+/// listening. Keep model and identity controls reachable without hovering.
+/// Focus and permission apply only to a single listen from the popover.
 struct FloatingListenerView: View {
     @EnvironmentObject private var store: ShellStore
-    @State private var hovering = false
-    @State private var isEditingTitle = false
-    @State private var titleDraft = ""
-    @State private var copied = false
+    @ViewState private var showFocus = false
+    @ViewState private var showIdentity = false
+    @ViewState private var showModels = false
+    @ViewState private var question = ""
+    @ViewState private var consent = false
+    @ViewState private var isEditingTitle = false
+    @ViewState private var titleDraft = ""
+    @ViewState private var copied = false
     @FocusState private var titleIsFocused: Bool
 
-    private let boxWidth: CGFloat = 316
+    private let boxWidth: CGFloat = 394
 
     private let sources: [(id: String, label: String, icon: String, hint: String)] = [
         ("system", "System", "speaker.wave.2", "Listen to what the computer is playing"),
@@ -35,8 +38,17 @@ struct FloatingListenerView: View {
         }
         .padding(14)
         .frame(width: boxWidth + 28)
-        .animation(.easeOut(duration: 0.16), value: hovering)
-        .onHover { hovering = $0 }
+        .onChange(of: showFocus) { open in
+            if !open {
+                question = ""
+                consent = false
+            }
+        }
+        .onChange(of: store.selectedSource) { _ in showFocus = false }
+        .onChange(of: store.selectedDirection) { _ in showFocus = false }
+        .onChange(of: store.selectedPreset) { _ in showFocus = false }
+        .onChange(of: store.selectedCaptureSeconds) { _ in showFocus = false }
+        .onChange(of: store.daemonOnline) { online in if !online { showFocus = false } }
         .preferredColorScheme(store.preferredColorScheme)
     }
 
@@ -45,7 +57,15 @@ struct FloatingListenerView: View {
     private var resultBox: some View {
         VStack(alignment: .leading, spacing: 10) {
             // Empty until something has actually been heard.
-            if let aggregate = store.floatingEvent?.aggregate {
+            if let failure = store.floatingError {
+                ScrollView {
+                    Text(failure)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+                .frame(height: 152)
+            } else if let aggregate = store.floatingEvent?.aggregate {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     editableTitle(aggregate.title ?? "Untitled reading")
                     Spacer(minLength: 4)
@@ -57,15 +77,33 @@ struct FloatingListenerView: View {
                     }
                 }
                 ScrollView(.vertical, showsIndicators: false) {
-                    Text(floatingSummary(aggregate))
-                        .font(.system(size: 13.5))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(floatingSummary(aggregate))
+                            .font(.system(size: 13.5))
+                        if let event = store.floatingEvent {
+                            Text(receipt(event))
+                                .font(.caption)
+                        }
+                    }
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                    .textSelection(.enabled)
                 }
                 .frame(height: 152)
             } else {
-                Color.clear.frame(height: 152)
+                VStack(spacing: 10) {
+                    if store.selectedSource != "file", store.selectedDirection == "past", !store.isListenBusy {
+                        Text(store.armedSource == nil ? "Arm Past to buffer this source in memory. Listen takes only the audio already heard." : "Past is armed. Listen takes up to the last \(Int(store.selectedCaptureSeconds)) seconds.")
+                    } else if !store.isListenBusy {
+                        Text(store.selectedSource == "file" ? "Choose a file with Listen." : "Next \(store.selectedCaptureSeconds.formatted()) s · \(store.selectedSource.capitalized)")
+                    }
+                }
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity)
+                .frame(height: 152)
             }
 
             footerStrip
@@ -80,7 +118,12 @@ struct FloatingListenerView: View {
     /// bottom-right corner of the box.
     private var footerStrip: some View {
         HStack(spacing: 8) {
-            if let status = footerStatusText {
+            if !store.isListenBusy, store.daemonOnline, store.selectedSource != "file", !store.loadingModel {
+                if store.selectedDirection == "past" { pastButton }
+                Toggle("Allow once", isOn: $store.permitSourceOnce)
+                    .controlSize(.small)
+                    .help("I have permission to listen to this \(store.selectedSource) source for one capture.")
+            } else if let status = footerStatusText {
                 Text(status)
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(.secondary)
@@ -110,40 +153,82 @@ struct FloatingListenerView: View {
         if !store.daemonOnline { return "daemon offline" }
         // The progress line and live meter already communicate hearing. Keep
         // the compact footer from repeating a second listening label.
-        if store.isListening { return nil }
-        if store.isProcessing || store.isAnalyzingNativeSystemAudio { return "operating listening…" }
+        if store.isListening { return store.listeningStatusText }
+        if store.loadingModel { return "Loading local model…" }
+        if store.isProcessing { return store.listeningStatusText }
         if store.engineState == "warming" { return "warming the ear" }
         return nil
     }
 
-    // MARK: - Controls around the box (hover)
+    private var pastButton: some View {
+        Button(store.armedSource == nil ? "Arm Past" : "Disarm Past") {
+            if store.armedSource == nil { Task { await store.armPast() } }
+            else { store.disarmPast() }
+        }
+        .controlSize(.small)
+        .disabled(store.isArming || store.isListenBusy || !store.daemonOnline)
+    }
+
+    private func receipt(_ event: ListeningEventSummary) -> String {
+        let actual = event.apparatus?.model_ids?.joined(separator: ", ") ?? ""
+        var details = [actual.isEmpty ? (event.apparatus?.substrate == "dsp_toolchain" ? "DSP only" : "Model unreported") : "Reported \(actual)"]
+        if let requested = store.floatingRequestedModel { details.insert("Requested \(requested)", at: 0) }
+        if let plan = event.listening_plan {
+            if let preset = plan.resolved_preset { details.append(preset) }
+            if let modes = plan.modes, !modes.isEmpty { details.append(modes.joined(separator: ", ")) }
+            if let status = plan.pass_status, !status.isEmpty {
+                details.append(status.keys.sorted().map { "\($0) \(status[$0] ?? "unknown")" }.joined(separator: ", "))
+            }
+        }
+        if let duration = event.segment?.durationMs {
+            details.append("\((Double(duration) / 1000).formatted()) s")
+        }
+        if let identity = event.listening_identity, let state = identity.application {
+            details.append("LISTENING.md \(state) \(identity.sha256?.prefix(8) ?? "")")
+        }
+        return details.joined(separator: " · ")
+    }
+
+    // MARK: - Controls around the box
 
     private var topControls: some View {
         HStack(spacing: 8) {
             presetMenu
+            modelButton
             Spacer(minLength: 0)
+            focusButton
+            identityButton
             closeButton
         }
         .frame(width: boxWidth)
-        .opacity(hovering ? 1 : 0)
-        .allowsHitTesting(hovering)
     }
 
     private var bottomControls: some View {
         HStack(spacing: 6) {
             sourcePill
-            directionPill
+            if store.selectedSource != "file" {
+                directionPill
+                durationMenu
+            }
             Spacer(minLength: 0)
             listenButton
             controlCenterButton
         }
         .frame(width: boxWidth)
-        .opacity(hovering ? 1 : 0)
-        .allowsHitTesting(hovering)
     }
 
     private var presetMenu: some View {
         Menu {
+            Menu(store.selectedMode ?? "AKOÚŌ mode") {
+                Button("Route default") { store.selectedMode = nil }
+                ForEach(store.modes, id: \.self) { mode in
+                    Button { store.selectedMode = mode } label: {
+                        if mode == store.selectedMode { Label(mode, systemImage: "checkmark") }
+                        else { Text(mode) }
+                    }
+                }
+            }
+            Divider()
             ForEach(store.presets) { preset in
                 Button {
                     store.selectedPreset = preset.id
@@ -163,6 +248,7 @@ struct FloatingListenerView: View {
                 Text(currentPresetName)
                     .font(.system(size: 13, weight: .medium))
                     .lineLimit(1)
+                    .frame(maxWidth: 82)
             }
         }
         .menuStyle(.borderlessButton)
@@ -177,6 +263,126 @@ struct FloatingListenerView: View {
         .frost(cornerRadius: 13)
         .help(currentPresetDescription)
         .disabled(store.isListenBusy)
+    }
+
+    private var identityButton: some View {
+        Button {
+            if store.requiresBearer { showIdentity = true }
+            else { store.openDashboard(listeningIdentity: true) }
+        } label: {
+            Image(systemName: "doc.text")
+                .frame(width: 28, height: 28)
+        }
+        .buttonStyle(.plain)
+        .frost(cornerRadius: 13)
+        .help("Edit LISTENING.md")
+        .accessibilityLabel("Edit LISTENING.md")
+        .disabled(!store.daemonOnline)
+        .popover(isPresented: $showIdentity) { ListeningIdentityEditor().environmentObject(store) }
+    }
+
+    private var focusButton: some View {
+        Button { showFocus = true } label: {
+            Image(systemName: "plus.bubble")
+                .frame(width: 28, height: 28)
+        }
+        .buttonStyle(.plain)
+        .frost(cornerRadius: 13)
+        .help("Add a focus question or confirm source permission for one listen")
+        .accessibilityLabel("Add question or consent")
+        .disabled(store.isListenBusy || store.isArming || store.loadingModel || !store.daemonOnline)
+        .popover(isPresented: $showFocus) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("One listen · \(store.selectedSource.capitalized)").font(.headline)
+                TextField("Optional focus question", text: $question, axis: .vertical)
+                    .lineLimit(2...6)
+                Toggle("I have permission to use this source for this listen.", isOn: $consent)
+                if question.unicodeScalars.count > 4096 {
+                    Text("Shorten the question to 4096 characters.").foregroundStyle(.secondary)
+                }
+                HStack {
+                    Button("Cancel") { showFocus = false }
+                    Spacer()
+                    Button("Listen once") {
+                        store.listenNow(question: question, consent: consent)
+                        showFocus = false
+                    }
+                    .disabled(store.isListenBusy || question.unicodeScalars.count > 4096
+                              || (store.selectedSource != "file" && !store.permitSourceOnce && !consent))
+                }
+            }
+            .padding()
+            .frame(width: 318)
+        }
+    }
+
+    private var modelButton: some View {
+        let signal = store.selectedPreset == "signal"
+        let name = signal ? "DSP only" : (store.selectedModel?.name ?? "Owner defaults")
+        return Button { showModels = true } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "cpu")
+                Text(name).lineLimit(1).truncationMode(.middle)
+            }
+            .font(.system(size: 12, weight: .medium))
+            .padding(.horizontal, 9)
+            .frame(height: 28)
+        }
+        .buttonStyle(.plain)
+        .frost(cornerRadius: 13)
+        .help(signal ? "Signal uses no model" : "Select or load a local model · \(name)")
+        .accessibilityLabel("Listening model · \(name)")
+        .disabled((signal && !store.loadingModel) || store.isListenBusy)
+        .popover(isPresented: $showModels) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("Local listening model").font(.headline)
+                    Spacer()
+                    Button("Refresh") { Task { await store.loadPresets() } }
+                }
+                Text("For this listener only · \(store.ownerLabel ?? "Oída")").foregroundStyle(.secondary)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Button {
+                            store.selectedModel = nil
+                        } label: {
+                            Label("Owner defaults", systemImage: store.selectedModel == nil ? "checkmark.circle.fill" : "circle")
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.loadingModel)
+                        ForEach(store.models) { model in
+                            Button {
+                                store.selectedModel = model
+                            } label: {
+                                HStack {
+                                    Image(systemName: model.id == store.selectedModel?.id ? "checkmark.circle.fill" : "circle")
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(model.name)
+                                        Text(model.status).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!model.canListen || store.loadingModel)
+                        }
+                    }
+                }
+                .frame(height: 190)
+                HStack {
+                    Button(store.loadingModel ? "Cancel load" : "Load selected model") {
+                        if store.loadingModel { store.stopListening() }
+                        else { Task { await store.loadSelectedModel() } }
+                    }
+                    .disabled(store.cancelling || (!store.loadingModel && store.selectedModel?.canLoad != true))
+                    Spacer()
+                    Button("Done") { showModels = false }
+                }
+            }
+            .padding()
+            .frame(width: 330)
+        }
     }
 
     private var closeButton: some View {
@@ -242,12 +448,30 @@ struct FloatingListenerView: View {
         .frost(cornerRadius: 13)
     }
 
+    private var durationMenu: some View {
+        Menu {
+            ForEach([1, 5, 10, 15, 30, 60, 120], id: \.self) { seconds in
+                Button("\(seconds) seconds") { store.selectedCaptureSeconds = Double(seconds) }
+            }
+        } label: {
+            Text("\(store.selectedCaptureSeconds.formatted())s")
+                .font(.system(size: 11, weight: .medium))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .padding(6)
+        .frost(cornerRadius: 13)
+        .help("Capture duration")
+        .disabled(store.isListenBusy)
+    }
+
     private var listenButton: some View {
         Button {
-            if store.isListening {
+            if store.isListenBusy {
                 store.stopListening()
-            } else if !store.isProcessing {
-                Task { await store.listenNow() }
+            } else {
+                store.listenNow()
             }
         } label: {
             HStack(spacing: 6) {
@@ -258,7 +482,7 @@ struct FloatingListenerView: View {
                         Circle()
                             .stroke(Color.primary.opacity(0.22), lineWidth: 0.75)
                     }
-                Text(store.isListening ? "Hearing" : (store.isProcessing ? "Operating" : "Listen"))
+                Text(store.cancelling ? "Stopping" : (store.isListenBusy ? "Stop" : "Listen"))
                     .font(.system(size: 13, weight: .semibold))
             }
             .padding(.horizontal, 12)
@@ -270,8 +494,9 @@ struct FloatingListenerView: View {
             .foregroundStyle(Color(nsColor: .windowBackgroundColor))
         }
         .buttonStyle(.plain)
-        .disabled(store.isProcessing)
-        .help(store.isListening ? "Stop listening" : (store.isProcessing ? "Operating listening on the captured audio" : "Listen \(store.selectedDirection == "future" ? "forward" : "back") on the \(store.selectedSource) source in \(currentPresetName) mode (\(store.listenHotkey))"))
+        .disabled(store.cancelling || store.isArming || store.loadingModel || !store.daemonOnline
+                  || (!store.isListenBusy && store.selectedSource != "file" && !store.permitSourceOnce))
+        .help(store.isListenBusy ? "Stop listening" : "Listen \(store.selectedDirection == "future" ? "forward" : "back") on the \(store.selectedSource) source in \(currentPresetName) mode (\(store.listenHotkey))")
     }
 
     private var glyphMotion: OidaListeningGlyph.Motion {
@@ -302,7 +527,7 @@ struct FloatingListenerView: View {
 
     private var currentPresetDescription: String {
         let preset = store.presets.first(where: { $0.id == store.selectedPreset })
-        return "Listening mode: \(preset?.name ?? store.selectedPreset). \(preset?.description ?? "")"
+        return "Listening mode: \(store.selectedMode ?? preset?.name ?? store.selectedPreset). \(preset?.description ?? "")"
     }
 
     @ViewBuilder
@@ -398,7 +623,7 @@ struct FloatingListenerView: View {
     }
 
     private var waveActive: Bool {
-        store.isListenBusy || store.isAnalyzingNativeSystemAudio || waveLevel > 0.02
+        store.isListenBusy || waveLevel > 0.02
     }
 
     private func floatingSummary(_ aggregate: ListeningAggregateSummary) -> String {

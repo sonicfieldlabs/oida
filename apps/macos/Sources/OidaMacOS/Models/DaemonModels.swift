@@ -49,7 +49,15 @@ struct CaptureRequestModel: Codable {
     let enabledSkillIDs: [String]?
     let songID: Bool?
 
+    let consent_granted: Bool?
+    let audio_model: AudioModelSelector?
+    let model_id: String?
+    let listening_mode: String?
+    let focus_question: String?
+
     enum CodingKeys: String, CodingKey {
+        case consent_granted, audio_model, model_id, listening_mode, focus_question
+
         case id
         case seconds
         case routePreset = "route_preset"
@@ -82,14 +90,6 @@ struct RoutePresetModel: Codable, Identifiable {
     }
 }
 
-struct AkouoSkillsResponse: Codable {
-    let routePresets: [RoutePresetModel]?
-
-    enum CodingKeys: String, CodingKey {
-        case routePresets = "route_presets"
-    }
-}
-
 struct ListenEventPayload: Codable {
     let path: String
     let routePreset: String
@@ -104,7 +104,20 @@ struct ListenEventPayload: Codable {
     let enabledSkillIDs: [String]?
     let songID: Bool
 
+    let consent_granted: Bool
+    let audio_model: AudioModelSelector?
+    let model_id: String?
+    let listening_mode: String?
+    let focus_question: String?
+    let operation_id: String
+    let response_mode: String
+    let ephemeral_delivery: Bool
+
     enum CodingKeys: String, CodingKey {
+        case consent_granted, audio_model, model_id, listening_mode, focus_question
+        case operation_id
+        case response_mode, ephemeral_delivery
+
         case path
         case routePreset = "route_preset"
         case sourceType = "source_type"
@@ -122,11 +135,12 @@ struct ListenEventPayload: Codable {
 
 struct ListenEventResponse: Codable {
     let listeningEvent: ListeningEventSummary?
-    let background: BackgroundStatusResponse?
+    let outcome: String?
+    let route_outcome: ListeningOutcome?
 
     enum CodingKeys: String, CodingKey {
         case listeningEvent = "listening_event"
-        case background
+        case outcome, route_outcome
     }
 }
 
@@ -759,6 +773,7 @@ struct RouteAppliedFilters: Codable {
 }
 
 struct NativeSystemAudioAnalyzeResponse: Codable {
+    let discard_capture: Bool?
     let path: String?
     let rawAudioPolicy: String?
     let retention: String?
@@ -768,10 +783,11 @@ struct NativeSystemAudioAnalyzeResponse: Codable {
     let sourceRoute: NativeSystemAudioRoutePayload?
     let trace: MemoryTraceSummary?
     let listeningEvent: ListeningEventSummary?
-    let background: BackgroundStatusResponse?
+    let outcome: String?
+    let route_outcome: ListeningOutcome?
 
     enum CodingKeys: String, CodingKey {
-        case path
+        case path, discard_capture
         case rawAudioPolicy = "raw_audio_policy"
         case retention
         case retentionPolicy = "retention_policy"
@@ -780,7 +796,7 @@ struct NativeSystemAudioAnalyzeResponse: Codable {
         case sourceRoute = "source_route"
         case trace
         case listeningEvent = "listening_event"
-        case background
+        case outcome, route_outcome
     }
 }
 
@@ -859,13 +875,35 @@ struct NativeSystemAudioCleanupError: Codable {
     let error: String?
 }
 
+struct ListeningPlanReceipt: Codable {
+    let requested_mode: String?
+    let requested_preset: String?
+    let resolved_preset: String?
+    let modes: [String]?
+    let pass_status: [String: String]?
+    let pass_roles: [String: String]?
+}
+
+struct ListeningApparatus: Codable {
+    let substrate: String?
+    let model_ids: [String]?
+}
+
+struct IdentityApplication: Codable {
+    let sha256: String?
+    let application: String?
+}
+
 struct ListeningEventSummary: Codable, Identifiable {
     let id: String
     let createdAt: String?
     let source: AudioSourceSummary?
     let segment: ListeningSegmentSummary?
     let routes: [ListeningRouteSummary]?
-    let aggregate: ListeningAggregateSummary?
+    let listening_plan: ListeningPlanReceipt?
+    let apparatus: ListeningApparatus?
+    let listening_identity: IdentityApplication?
+    var aggregate: ListeningAggregateSummary?
     let memory: MemoryLinksSummary?
     let musicID: MusicIdentificationSummary?
     let privacyMode: String?
@@ -877,7 +915,7 @@ struct ListeningEventSummary: Codable, Identifiable {
         case source
         case segment
         case routes
-        case aggregate
+        case aggregate, apparatus, listening_identity, listening_plan
         case memory
         case musicID = "music_id"
         case privacyMode = "privacy_mode"
@@ -898,7 +936,7 @@ struct MusicIdentificationSummary: Codable {
 }
 
 struct ListeningAggregateSummary: Codable {
-    let title: String?
+    var title: String?
     let shortSummary: String?
     let detailedSummary: String?
     let primaryTags: [String]?
@@ -1139,7 +1177,17 @@ struct NativeSystemAudioAnalyzePayload: Codable {
     let enabledSkillIDs: [String]?
     let songID: Bool
 
+    let consent_granted: Bool
+    let audio_model: AudioModelSelector?
+    let model_id: String?
+    let listening_mode: String?
+    let focus_question: String?
+    let operation_id: String
+
     enum CodingKeys: String, CodingKey {
+        case consent_granted, audio_model, model_id, listening_mode, focus_question
+        case operation_id
+
         case path
         case routePreset = "route_preset"
         case privacyMode = "privacy_mode"

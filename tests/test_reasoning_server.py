@@ -57,8 +57,6 @@ class _Client:
         self.client = TestClient(
             create_app(profile="stub"), base_url="http://127.0.0.1", client=("127.0.0.1", 50000)
         )
-        # The mounted FastMCP session manager is process-global and explicitly
-        # single-run; endpoint tests do not need to start that lifespan.
         return self.client
 
     def __exit__(self, *args):
@@ -197,7 +195,18 @@ def test_listening_identity_endpoint_writes_the_harness_file_and_reaches_compile
         assert oversized.status_code == 422
 
 
-def test_memory_remember_normalizes_malformed_optional_event_fields() -> None:
+def _owner_event(client):
+    from test_server_integration import _write_tone
+
+    path = _write_tone(Path(os.environ["OIDA_DATA_DIR"]) / "owner.wav")
+    response = client.post("/gateway/listen", json={
+        "path": str(path), "response_mode": "full", "route_preset": "signal",
+    })
+    assert response.status_code == 200, response.text
+    return response.json()["listening_event"]
+
+
+def test_memory_remember_rejects_unverified_event_fields() -> None:
     with _Client() as client:
         response = client.post(
             "/memory/remember",
@@ -212,10 +221,17 @@ def test_memory_remember_normalizes_malformed_optional_event_fields() -> None:
             },
         )
 
-        assert response.status_code == 200
-        body = response.json()
+        assert response.status_code == 400
+        assert "full listening event" in response.json()["detail"]
+        verified = _owner_event(client)
+        verified["tags"] = "not-a-list"
+        verified["memory"] = "invalid"
+        saved = client.post("/memory/remember", json={"event": verified, "tags": ["requested"]})
+        assert saved.status_code == 200, saved.text
+        body = saved.json()
         assert body["event"]["memory"]["saved_trace_id"] == body["trace"]["id"]
-        assert body["trace"]["tags"] == ["requested"]
+        assert "requested" in body["trace"]["tags"]
+        assert "not-a-list" not in body["trace"]["tags"]
 
 
 def test_memory_note_creates_a_separate_linked_human_record() -> None:
@@ -223,7 +239,7 @@ def test_memory_note_creates_a_separate_linked_human_record() -> None:
         response = client.post(
             "/memory/remember",
             json={
-                "event": _event("evt_human_response"),
+                "event": _owner_event(client),
                 "user_notes": "The ending felt quieter than the machine summary suggests.",
             },
         )
@@ -281,13 +297,14 @@ def test_report_endpoint_uses_configured_chunk_budget() -> None:
                 patch("oida.server.report_to_dict", return_value={"ok": True}),
             ):
                 response = client.post(
-                    "/report", json={"path": "/unused.wav", "profile": "audit"}
+                    "/report", json={"path": client.get("/sample-tone").json()["path"], "profile": "audit"}
                 )
 
     assert response.status_code == 200
     assert response.json()["ok"] is True
     assert response.json()["listening_identity"]["application"] == "inactive"
     assert report_mock.call_args.kwargs == {
+        "passes": ["transcribe", "events", "caption", "speech", "music"],
         "chunk_seconds": 12.0,
         "overlap_seconds": 5.0,
     }
@@ -322,7 +339,7 @@ def test_destructive_cleanup_limits_reject_negative_and_nonfinite_values() -> No
         valid_infinity_word = client.post(
             "/memory/remember",
             json={
-                "event": {"id": "evt_infinity_word", "aggregate": {"title": "Infinity"}}
+                "event": _owner_event(client), "tags": ["Infinity"]
             },
         )
         negative_thinking_budget = client.post(

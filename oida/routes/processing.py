@@ -33,7 +33,7 @@ class Handoff(BaseModel):
         default_factory=list, max_length=24
     )
     count: Literal[2, 4, 6] = 2
-    consent_granted: bool = False
+    consent_granted: bool = Field(default=False, strict=True)
     listen_role: str | None = Field(default=None, pattern="^[a-z0-9_-]{1,40}$")
     route_preset: Literal["signal", "basic", "field", "music", "voice"] = "signal"
 

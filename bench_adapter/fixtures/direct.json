@@ -1,0 +1,24 @@
+{
+  "command": "/tech",
+  "input": {
+    "objectName": "ed59c7ac880b4196ac0c40e54039026f",
+    "inputType": "mixed",
+    "prompt": "What changes, when, and what cannot be established?",
+    "blindObjectName": "ed59c7ac880b4196ac0c40e54039026f",
+    "audioPayload": {
+      "fileName": "ed59c7ac880b4196ac0c40e54039026f.wav",
+      "fileType": "audio/wav",
+      "format": "wav",
+      "dataBase64": "UklGRiYAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQIAAAAAAA=="
+    }
+  },
+  "model": {
+    "id": "fixture-runner",
+    "provider": "local",
+    "modality": "audio"
+  },
+  "options": {
+    "audioMode": "chat-input-audio",
+    "maxTokens": 512
+  }
+}

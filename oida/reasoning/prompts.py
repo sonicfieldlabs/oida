@@ -14,7 +14,8 @@ from oida.reasoning.contracts import (
 from oida.reasoning.evidence import safe_external_text
 from oida.akouo_skills import route_preset
 from oida.listening_identity import MAX_LISTENING_IDENTITY_CHARS
-from harness.akouo.routing import claim_permissions_for, route_for_command
+from harness.akouo.routing import EVIDENCE_LEVELS, claim_permissions_for, route_for_command
+from harness.types import AKOUO_OWNER, LISTENING_MODES
 
 
 HARD_SYSTEM_RULES = """You are Oída's event-grounded conversation reasoner for sound and listening. Maintain a neutral evidentiary stance.
@@ -207,17 +208,7 @@ def trusted_route_instructions(event: dict[str, Any]) -> str | None:
 
     routes = event.get("routes") if isinstance(event.get("routes"), list) else []
     preset_id: str | None = None
-    evidence_level = "mixed"
-    allowed_levels = {
-        "none",
-        "prompt_only",
-        "metadata_only",
-        "decoded_audio_metadata",
-        "measured_signal",
-        "transcript_or_caption",
-        "contextual_note",
-        "mixed",
-    }
+    evidence_level = "none"
     for route in routes[:32]:
         if not isinstance(route, dict):
             continue
@@ -230,7 +221,7 @@ def trusted_route_instructions(event: dict[str, Any]) -> str | None:
                 continue
             preset_id = candidate
             level = str(structured.get("evidence_level") or "").strip()
-            if level in allowed_levels:
+            if level in EVIDENCE_LEVELS:
                 evidence_level = level
             break
     if preset_id is None:
@@ -238,13 +229,46 @@ def trusted_route_instructions(event: dict[str, Any]) -> str | None:
     preset = route_preset(preset_id)
     command = route_for_command(preset.akouo_command)
     permissions = claim_permissions_for(evidence_level, preset.akouo_command)
+    plan = event.get("listening_plan")
+    modes = command.modes
+    mode_status = {}
+    if (
+        isinstance(plan, dict)
+        and plan.get("contract") == "oida/listening-plan/v1"
+        and plan.get("owner_contract") == AKOUO_OWNER["contract"]
+        and plan.get("command") == command.command
+        and plan.get("resolved_preset") == preset.id
+    ):
+        selected = plan.get("modes")
+        if (
+            isinstance(selected, list)
+            and 0 < len(selected) <= len(LISTENING_MODES)
+            and all(mode in LISTENING_MODES for mode in selected)
+        ):
+            modes = selected
+            statuses = plan.get("mode_status")
+            if isinstance(statuses, dict):
+                known = (
+                    "executed",
+                    "post_interpretation",
+                    "partial",
+                    "unavailable",
+                    "failed",
+                    "unobservable",
+                )
+                mode_status = {
+                    mode: statuses[mode]
+                    for mode in modes
+                    if statuses.get(mode) in known
+                }
     guidance = {
         "route_preset": preset.id,
         "route_name": preset.name,
         "route_purpose": preset.description,
         "akouo_command": command.command,
         "akouo_summary": command.summary,
-        "listening_modes": command.modes,
+        "listening_modes": modes,
+        "mode_status": mode_status,
         "evidence_level": evidence_level,
         "claim_permissions": permissions,
         "conversation_rule": (

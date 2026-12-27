@@ -21,6 +21,7 @@ from oida.routes.models import (
     CovenantSaveRequest,
     EngineModelBody,
     ListeningIdentitySaveRequest,
+    WarmSelectionRequest,
     SonicFieldExploreRequest,
     SonicFieldRevealRequest,
 )
@@ -86,6 +87,38 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
     def engine_warm_endpoint() -> dict[str, object]:
         started = start_prewarm()
         return {"started": started, **engine_status()}
+
+    @router.post("/engine/warm-selection")
+    def warm_selection(req: WarmSelectionRequest) -> dict[str, object]:
+        from oida.engine_base import use_listening_model
+        from oida.operation_control import checkpoint
+        from oida.reasoning.audio_selection import resolve, use_audio_model
+
+        def load():
+            try:
+                spec = resolve(req.audio_model)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+            if spec.provider_id != "oida_moss" or config.profile != "mac-mps":
+                raise HTTPException(400, "Only a local MOSS checkpoint can be loaded here")
+            target = ctx.resolve_moss_model(spec.id)
+            if not target or not (Path(target) / "config.json").is_file():
+                raise HTTPException(400, "Selected checkpoint is not installed")
+            local = engine.local_engine
+            primary = getattr(local, "primary", local)
+            kind = "instruct" if "fast_perception" in spec.roles else "thinking"
+            with use_listening_model(target), use_audio_model(req.audio_model):
+                checkpoint()
+                if primary.model_id_for_kind(kind) != target:
+                    raise HTTPException(409, "Selected checkpoint changed before loading")
+                local.prewarm(kind)
+                checkpoint()
+                if not primary.is_resident(target):
+                    raise HTTPException(409, "Selected checkpoint is no longer resident")
+                return dict(status="ready", model_id=spec.id, deployment_id=req.audio_model.deployment_id,
+                            checkpoint=Path(target).name, operation_id=req.operation_id)
+
+        return operations.run(req.operation_id, load, deadline_at=req.deadline_at)
 
     @router.post("/engine/model")
     def engine_model_endpoint(req: EngineModelBody) -> dict[str, object]:
@@ -225,6 +258,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
             listening_identity_store.save(
                 body.text,
                 expected_sha256=body.expected_sha256,
+                expected_document_sha256=body.expected_document_sha256,
             )
         except ListeningIdentityConflict as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -273,6 +307,7 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
                 checker.refuse_source("file")
                 or checker.refuse_quiet_hours()
                 or checker.refuse_missing_consent()
+                or checker.speech_privacy_rule()
                 or (limit is not None and audio_ms > limit * 1000)
                 or any(
                     rule["verb"] in {"do_not_retain", "do_not_reveal", "ignore", "coarsen"}
@@ -399,4 +434,4 @@ def build_router(ctx) -> tuple[APIRouter, dict[str, Any]]:
         }
 
 
-    return router, {"health": health}
+    return router, {"health": health, "warm_selection": warm_selection}

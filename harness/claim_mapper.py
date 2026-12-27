@@ -7,28 +7,23 @@ from typing import Any
 
 from harness.types import CLAIM_CATEGORIES, empty_claim_taxonomy
 
+# Neither the source rate nor the model name proves the input a provider
+# consumed. Preserve the guards even when that preprocessing is unknown.
+_SPATIAL_REASON = "Stereo-image and spatial-position claims require verified channels or spatial measurements."
+_HIGHFREQ_REASON = "Content above roughly 8 kHz requires verified input bandwidth or spectral measurements."
+_LEVEL_REASON = "Absolute physical level requires calibrated measurements or capture metadata."
+
 FORBIDDEN_QUERY_TERMS = [
-    ("above 8 khz", "MOSS-Audio cannot hear above roughly 8 kHz because it receives 16 kHz mono input."),
-    (">8 khz", "MOSS-Audio cannot hear above roughly 8 kHz because it receives 16 kHz mono input."),
-    ("ultrasonic", "MOSS-Audio cannot hear ultrasonic content; use DSP where the native sample rate permits it."),
-    ("stereo image", "MOSS-Audio receives mono audio; stereo-image claims require DSP."),
-    ("stereo width", "MOSS-Audio receives mono audio; stereo-width claims require DSP."),
-    ("stereo field", "MOSS-Audio receives mono audio; stereo-field claims require DSP."),
-    ("spatial width", "MOSS-Audio receives mono audio; spatial-width claims require DSP or spatial metadata."),
-    ("absolute level", "MOSS-Audio cannot know absolute physical playback or capture level."),
+    ("above 8 khz", _HIGHFREQ_REASON),
+    (">8 khz", _HIGHFREQ_REASON),
+    ("ultrasonic", "Ultrasonic content requires verified measurements above 20 kHz."),
+    ("stereo image", _SPATIAL_REASON),
+    ("stereo width", _SPATIAL_REASON),
+    ("stereo field", _SPATIAL_REASON),
+    ("spatial width", _SPATIAL_REASON),
+    ("absolute level", _LEVEL_REASON),
 ]
 
-
-# Output-side forbidden matcher. MOSS hears 16 kHz mono, so any MOSS-*generated* claim
-# about stereo image / spatial position, content above ~8 kHz, or absolute physical level
-# is unsupported and must be demoted to `undetermined`. This is deliberately broader than
-# the question matcher above (it catches paraphrases the 8-term list misses) and is the
-# load-bearing suppressor applied to caption / event / speech / music text. Relative
-# descriptors ("bright", "high-pitched", "loud") are intentionally NOT matched: they are
-# legitimate perceptual captions, not absolute-physical claims.
-_SPATIAL_REASON = "MOSS-Audio receives 16 kHz mono audio; stereo-image / spatial-position claims require DSP."
-_HIGHFREQ_REASON = "MOSS-Audio receives 16 kHz mono audio and cannot hear content above roughly 8 kHz; verify with DSP."
-_LEVEL_REASON = "MOSS-Audio cannot know absolute physical level; absolute-level claims require DSP or capture metadata."
 
 _FORBIDDEN_OUTPUT_PHRASES: list[tuple[str, str]] = [
     ("stereo image", _SPATIAL_REASON),
@@ -76,6 +71,12 @@ DEFAULT_CLAIM_PERMISSIONS = {
 }
 
 
+def model_label(model) -> str:
+    """Keep registered IDs intact without copying local checkpoint paths into claims."""
+    text = str(model or "Unattributed model")
+    return text.rstrip("/").rsplit("/", 1)[-1] if text.startswith(("/", "~/")) else text
+
+
 def map_report_to_claims(
     report: dict[str, Any],
     *,
@@ -96,16 +97,33 @@ def map_report_to_claims(
         # exception never applies to model, transcript, audio, or sensor output.
         permissions["heard_allowed"] = True
     claims = empty_claim_taxonomy()
-    model_name = str(report.get("engine", {}).get("model") or "MOSS-Audio")
+    engine = report.get("engine") or {}
+    receipts = [
+        row for row in engine.get("pass_provenance") or [] if isinstance(row, dict)
+    ]
+
+    def model_for(task: str) -> str:
+        # Mixed reports can have a different adapter for every pass. Only
+        # older reports without named passes use the aggregate model label.
+        if any(row.get("pass_name") for row in receipts):
+            models = dict.fromkeys(
+                model_label(row["model"])
+                for row in receipts
+                if row.get("pass_name") == task
+                and row.get("model")
+                and row.get("dispatch_status", "accepted") == "accepted"
+            )
+            return ", ".join(models) or "Unattributed model"
+        return model_label(engine.get("model"))
 
     _map_dsp(report, claims)
     _map_host_observations(report, claims)
     _map_signal_interpretation(report, claims)
-    _map_transcript(report, claims, model_name)
-    _map_events(report, claims, model_name)
-    _map_caption(report, claims, model_name)
-    _map_speech(report, claims, model_name)
-    _map_music(report, claims, model_name)
+    _map_transcript(report, claims, model_for("transcribe"))
+    _map_events(report, claims, model_for("events"))
+    _map_caption(report, claims, model_for("caption"))
+    _map_speech(report, claims, model_for("speech"))
+    _map_music(report, claims, model_for("music"))
     _map_uncertainty(report, claims)
     _map_forbidden_query(question, claims, report)
     _filter_permissions(claims, permissions)
@@ -266,7 +284,7 @@ def _map_transcript(report: dict[str, Any], claims: dict[str, list[dict[str, str
         time_range = _range(segment.get("t0"), segment.get("t1"))
         statement = f"Transcript{time_range}: {segment['text']}"
         confidence = str(segment.get("confidence") or "medium")
-        add(claims, "inferred", statement, confidence, f"{model_name} ASR, temp 0, timestamp anchored when available")
+        add(claims, "inferred", statement, confidence, f"{model_name} ASR, timestamp anchored when available")
 
 
 def _map_events(report: dict[str, Any], claims: dict[str, list[dict[str, str]]], model_name: str) -> None:
@@ -293,7 +311,7 @@ def _map_events(report: dict[str, Any], claims: dict[str, list[dict[str, str]]],
             add(
                 claims,
                 "undetermined",
-                f"Unsupported MOSS event claim remains undetermined: {statement}",
+                f"Unsupported model event claim remains undetermined: {statement}",
                 "undetermined",
                 forbidden_reason,
                 time_range=time_range,
@@ -317,7 +335,7 @@ def _map_caption(report: dict[str, Any], claims: dict[str, list[dict[str, str]]]
             add(
                 claims,
                 "undetermined",
-                f"Unsupported MOSS caption claim remains undetermined: {dense.strip()}",
+                f"Unsupported model caption claim remains undetermined: {dense.strip()}",
                 "undetermined",
                 forbidden_reason,
             )
@@ -367,7 +385,7 @@ def _map_music(report: dict[str, Any], claims: dict[str, list[dict[str, str]]], 
             add(
                 claims,
                 "undetermined",
-                f"Unsupported MOSS music-analysis claim remains undetermined: {description.strip()}",
+                f"Unsupported model music-analysis claim remains undetermined: {description.strip()}",
                 "undetermined",
                 forbidden_reason,
             )
@@ -381,7 +399,7 @@ def _map_music(report: dict[str, Any], claims: dict[str, list[dict[str, str]]], 
             add(
                 claims,
                 "inferred",
-                f"MOSS and DSP both support a tempo region near {float(dsp_bpm):.1f}-{float(moss_bpm):.1f} BPM.",
+                f"{model_name} and DSP both support a tempo region near {float(dsp_bpm):.1f}-{float(moss_bpm):.1f} BPM.",
                 "medium",
                 f"{model_name} music analysis + DSP bpmCandidate corroboration",
             )
@@ -389,7 +407,7 @@ def _map_music(report: dict[str, Any], claims: dict[str, list[dict[str, str]]], 
             add(
                 claims,
                 "undetermined",
-                f"Tempo is unresolved: DSP suggests {float(dsp_bpm):.1f} BPM while MOSS suggests {float(moss_bpm):.1f} BPM.",
+                f"Tempo is unresolved: DSP suggests {float(dsp_bpm):.1f} BPM while {model_name} suggests {float(moss_bpm):.1f} BPM.",
                 "undetermined",
                 "Mandatory contradiction handling: disagreement remains undetermined.",
             )
@@ -418,7 +436,7 @@ def _map_forbidden_query(
         if term in lowered:
             if _term_is_supported(term, report):
                 continue
-            add(claims, "undetermined", statement, "undetermined", "MOSS-Audio 16 kHz mono input limitation")
+            add(claims, "undetermined", statement, "undetermined", "Unverified input or calibration")
 
 
 def _forbidden_output_reason(text: str, report: dict[str, Any] | None = None) -> str | None:
@@ -460,7 +478,8 @@ def _term_is_supported(term: str, report: dict[str, Any]) -> bool:
     if any(token in lowered for token in ("stereo", "spatial", "panned", "panning", "channel", "soundstage", "binaural", "surround")):
         return isinstance(apparatus.get("channels"), (int, float)) and int(apparatus["channels"]) >= 2
     if any(token in lowered for token in ("above 8", ">8", "ultrasonic", "khz")):
-        return isinstance(apparatus.get("bandwidth_limit_hz"), (int, float)) and float(apparatus["bandwidth_limit_hz"]) > 8000
+        floor_hz = 20000 if "ultrasonic" in lowered else 8000
+        return isinstance(apparatus.get("bandwidth_limit_hz"), (int, float)) and float(apparatus["bandwidth_limit_hz"]) > floor_hz
     if any(token in lowered for token in ("absolute", "sound pressure", "playback level", "physical level", "capture level", "spl")):
         return bool(apparatus.get("absolute_level_calibrated"))
     return False

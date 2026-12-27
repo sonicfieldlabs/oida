@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+from typing import Literal
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 
@@ -15,11 +16,10 @@ from oida.gateway import GATEWAY_CONTRACT, gateway_manifest
 from oida.reporting import caption, direct_analysis, events, music, speech, transcribe
 from oida.reportschema import dump_model
 from oida.routes.helpers import (
-    _require_existing_path,
     iter_routes,
     sample_tone_path,
-    save_upload,
 )
+from oida.routes.perception_policy import legacy_perception, save_admitted_upload
 from oida.routes.models import (
     specialist_listen,
     CaptionRequest,
@@ -139,9 +139,12 @@ def build_router(ctx) -> tuple[APIRouter, APIRouter]:
     router = basic_router
     @router.post("/upload")
     def upload_endpoint(
-        file: UploadFile = File(...), operation_id: str | None = Form(None)
+        file: UploadFile = File(...), operation_id: str | None = Form(None),
+        consent_granted: Literal["true", "false"] = Form("false"),
     ) -> dict[str, object]:
-        return operations.run(operation_id, lambda: save_upload(file))
+        return operations.run(
+            operation_id, lambda: save_admitted_upload(ctx, file, "file", consent_granted == "true")
+        )
 
     @router.get("/operations/{identifier}")
     def operation_receipt(identifier: str):
@@ -169,18 +172,18 @@ def build_router(ctx) -> tuple[APIRouter, APIRouter]:
     @router.post("/transcribe")
     def transcribe_endpoint(req: TranscribeRequest) -> dict[str, object]:
         try:
-            path = _require_existing_path(req.path)
-            gate = None
-            if req.speech_quality_threshold is not None:
-                from oida.routes.analysis import SpeechQuality
-                gate = app.state.speech_quality_gate(SpeechQuality(
-                    audio_path=str(path), threshold=req.speech_quality_threshold,
-                    consent_granted=req.consent_granted))
-                if gate.get("outcome") in {"refused", "withheld"}:
-                    return gate
-                if gate.get("recommendation") != "direct":
-                    return {"outcome": "review", "speech_quality": gate}
-            result, engine_result = transcribe(engine, str(path), req.timestamps)
+            with legacy_perception(ctx, req, "transcribe") as (path, *_):
+                gate = None
+                if req.speech_quality_threshold is not None:
+                    from oida.routes.analysis import SpeechQuality
+                    gate = app.state.speech_quality_gate(SpeechQuality(
+                        audio_path=path, threshold=req.speech_quality_threshold,
+                        consent_granted=req.consent_granted))
+                    if gate.get("outcome") in {"refused", "withheld"}:
+                        return gate
+                    if gate.get("recommendation") != "direct":
+                        return {"outcome": "review", "speech_quality": gate}
+                result, engine_result = transcribe(engine, path, req.timestamps)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"transcript": dump_model(result), "engine": dump_model(engine_result),
@@ -195,8 +198,8 @@ def build_router(ctx) -> tuple[APIRouter, APIRouter]:
         if req.specialist:
             return specialist_listen(ctx, req, req.specialist, None)
         try:
-            path = _require_existing_path(req.path)
-            result, engine_result = events(engine, str(path))
+            with legacy_perception(ctx, req, "events") as (path, *_):
+                result, engine_result = events(engine, path)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"events": dump_model(result), "engine": dump_model(engine_result)}
@@ -206,8 +209,8 @@ def build_router(ctx) -> tuple[APIRouter, APIRouter]:
         if req.specialist:
             return specialist_listen(ctx, req, req.specialist, "Caption the audible scene.")
         try:
-            path = _require_existing_path(req.path)
-            result, engine_result = caption(engine, str(path), req.detail)
+            with legacy_perception(ctx, req, "caption") as (path, *_):
+                result, engine_result = caption(engine, path, req.detail)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"caption": dump_model(result), "engine": dump_model(engine_result)}
@@ -215,8 +218,8 @@ def build_router(ctx) -> tuple[APIRouter, APIRouter]:
     @router.post("/speech")
     def speech_endpoint(req: PathRequest) -> dict[str, object]:
         try:
-            path = _require_existing_path(req.path)
-            result, engine_result = speech(engine, str(path))
+            with legacy_perception(ctx, req, "speech") as (path, *_):
+                result, engine_result = speech(engine, path)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"speech": dump_model(result), "engine": dump_model(engine_result)}
@@ -226,8 +229,8 @@ def build_router(ctx) -> tuple[APIRouter, APIRouter]:
         if req.specialist:
             return specialist_listen(ctx, req, req.specialist, "Describe harmonic, rhythmic and mix evidence.")
         try:
-            path = _require_existing_path(req.path)
-            result, engine_result = music(engine, str(path))
+            with legacy_perception(ctx, req, "music") as (path, *_):
+                result, engine_result = music(engine, path)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"music": dump_model(result), "engine": dump_model(engine_result)}
@@ -235,10 +238,10 @@ def build_router(ctx) -> tuple[APIRouter, APIRouter]:
     @router.post("/moss-analysis")
     def moss_analysis_endpoint(req: MossAnalysisRequest) -> dict[str, object]:
         try:
-            path = _require_existing_path(req.path)
-            result, engine_result = direct_analysis(
-                engine, str(path), req.mode, req.thinking_budget
-            )
+            with legacy_perception(ctx, req, "moss_analysis") as (path, *_):
+                result, engine_result = direct_analysis(
+                    engine, path, req.mode, req.thinking_budget
+                )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"analysis": result, "engine": dump_model(engine_result)}

@@ -12,7 +12,9 @@ was withheld are all on the record.
 ``CovenantEngine`` applies rules at four gates:
 
 - **input** — refuse sources (``do not listen``), honor ``quiet hours``,
-  cap ``max window`` — before any perception runs;
+  cap ``max window`` and optionally ``require speech-free audio`` before listening.
+  The latter requires local voice activity detection (speech-privacy extra)
+  and refuses the entire input if detection is unavailable or positive;
 - **content** — release ignored classes (``ignore: speech``, ``ignore:
   music``) after triage: their perception passes are never run, and any
   trace of them in the report is dropped, counted, and attributed;
@@ -94,12 +96,15 @@ _VERB_ALIASES: list[tuple[str, str]] = [
     ("max window", "max_window"),
     ("ventana maxima", "max_window"),
     ("ventana máxima", "max_window"),
+    ("require speech-free audio", "require_speech_free_audio"),
+    ("requiere audio sin habla", "require_speech_free_audio"),
     ("require consent", "require_consent"),
     ("requiere consentimiento", "require_consent"),
 ]
 
 _SOURCE_ALIASES = {
     "microphone": "microphone", "mic": "microphone", "micrófono": "microphone", "microfono": "microphone",
+    "daw": "daw-bus", "daw-bus": "daw-bus", "daw bus": "daw-bus",
     "system output": "system-output", "system-output": "system-output", "system": "system-output",
     "salida del sistema": "system-output", "sistema": "system-output",
     "file": "file", "files": "file", "archivo": "file", "archivos": "file",
@@ -203,7 +208,10 @@ def _parse_rule(line: str) -> dict[str, Any] | None:
         return None
     verb, rest = matched
     rule: dict[str, Any] = {"verb": verb, "text": line}
-    if verb == "do_not_listen":
+    if verb == "require_speech_free_audio":
+        if rest:
+            return None
+    elif verb == "do_not_listen":
         subjects = [_SOURCE_ALIASES.get(s) for s in _split_subjects(rest)]
         subjects = [s for s in subjects if s]
         if not subjects:
@@ -321,6 +329,7 @@ def parse_covenant(text: str, *, fallback_name: str = "covenant") -> Covenant:
 _PASS_BY_ASPECT = {
     "transcript": {"transcribe"},
     "speaker-identity": {"transcribe", "speech"},
+    "affect": {"speech", "music"},  # Both recipes solicit affective interpretation.
     "events": {"events"},
     "song-identity": set(),  # enforced at the songid toggle, not a MOSS pass
 }
@@ -343,6 +352,7 @@ class CovenantEngine:
     def refuse_source(self, source_type: str) -> str | None:
         """Return the refusing rule text when the covenant refuses this source."""
         normalized = {
+            "daw_bus": "daw-bus",
             "live_input": "microphone",
             "system_output": "system-output",
             "buffer": "microphone",
@@ -377,6 +387,10 @@ class CovenantEngine:
         for rule in self.covenant.rules_for("require_consent"):
             return str(rule["text"])
         return None
+
+    def speech_privacy_rule(self) -> str | None:
+        rules = self.covenant.rules_for("require_speech_free_audio")
+        return rules[0]["text"] if rules else None
 
     def forbids_speech(self) -> bool:
         """True when speech routes or speech disclosures are barred by this covenant."""
@@ -486,7 +500,7 @@ class CovenantEngine:
         return out
 
     def _ignored_classes(self) -> list[str]:
-        out: list[str] = []
+        out = ["speech"] if self.speech_privacy_rule() else []
         for rule in self.covenant.rules_for("ignore"):
             out.extend(rule.get("subjects", []))
         return out
@@ -560,6 +574,16 @@ class CovenantEngine:
                     "speech_content": True,
                     "withheld": True,
                 }
+        if "affect" in aspects:
+            # The host may already have run these tasks before admission.
+            for section in ("music", "speech"):
+                _drop(section, "do_not_reveal", "affect")
+            observations = redacted.get("host_observations")
+            if isinstance(observations, list):
+                kept = [o for o in observations if not isinstance(o, dict) or o.get("category") != "interpreted"]
+                if len(kept) < len(observations):
+                    redacted["host_observations"] = kept
+                    withheld.append({"rule": "do_not_reveal", "subject": "affect", "count": len(observations) - len(kept)})
         if "music" in classes:
             _drop("music", "ignore", "music")
         if "events" in aspects:
@@ -582,12 +606,22 @@ class CovenantEngine:
             return command_output, []
         redacted = json.loads(json.dumps(command_output))
         withheld: list[dict[str, Any]] = []
+        from harness.akouo.command import summarize_visible_claims, synthesize_claims
+
         summary = redacted.get("claim_summary")
         if isinstance(summary, dict):
             dropped = summary.get("interpreted") or []
             if dropped:
                 withheld.append({"rule": "do_not_reveal", "subject": "affect", "count": len(dropped)})
                 summary["interpreted"] = []
+                redacted["synthesis"] = synthesize_claims(summary, redacted.get("command", "/listen"))
+        # A serialized command repeats the claims and their visible text in
+        # every mode. Rebuild the display text from the permitted categories.
+        for output in redacted.get("outputs") or []:
+            claims = output.get("listening_claims") if isinstance(output, dict) else None
+            if isinstance(claims, dict):
+                claims["interpreted"] = []
+                output["what_appears"] = summarize_visible_claims(claims)
         return redacted, withheld
 
     # -- location -------------------------------------------------------------
@@ -629,7 +663,10 @@ class CovenantEngine:
         return None
 
     def forbids_song_identity(self) -> bool:
-        return "song-identity" in self._withheld_aspects()
+        return "song-identity" in self._withheld_aspects() or "music" in self._ignored_classes()
+
+    def forbids_spectral_detail(self) -> bool:
+        return "spectral-detail" in self._withheld_aspects()
 
     # -- the record ------------------------------------------------------------
     def event_block(self, *, rules_applied: list[str], withheld: list[dict[str, Any]]) -> dict[str, Any]:

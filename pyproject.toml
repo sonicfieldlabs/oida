@@ -59,6 +59,7 @@ akouo-contract = { path = "vendor/akouo_contract-0.13.2-py3-none-any.whl" }
 akousmata = { path = "vendor/akousmata-0.10.7-py3-none-any.whl" }
 
 [project.optional-dependencies]
+speech-privacy = ["webrtcvad-wheels>=2.0.14,<3"]
 moss = [
     "fsspec>=2026.6.0",
   "accelerate>=1.15.0",
@@ -102,9 +103,14 @@ artifacts = ["oida/static/*", "oida/schemas/*"]
 [tool.hatch.build.targets.wheel.force-include]
 "integrations" = "oida/integration_assets"
 
-# Explicit source inputs exclude local reports, plans and operator state.
+# Anchor at the checkout root. Bare README.md and LICENSE also match SDK
+# checkouts inside local VST3 build directories.
 [tool.hatch.build.targets.sdist]
-include = ["oida", "harness", "bench_adapter", "integrations", "pyproject.toml", "README.md", "LICENSE", "NOTICE", "vendor/*.whl", "vendor/SHA256SUMS", "vendor/compatibility.json", "vendor/NOTICE.md"]
+include = [
+  "/oida", "/harness", "/bench_adapter", "/integrations",
+  "/pyproject.toml", "/README.md", "/LICENSE", "/NOTICE",
+  "/vendor/*.whl", "/vendor/SHA256SUMS", "/vendor/compatibility.json", "/vendor/NOTICE.md",
+]
 
 [tool.ruff.lint]
 # The rules ruff selected by default through 0.16. Ruff 0.17 selects many more by default;

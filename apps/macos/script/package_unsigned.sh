@@ -8,6 +8,14 @@ MIN_SYSTEM_VERSION="13.0"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
+if [[ -n "${OIDA_PACKAGE_OUT:-}" ]]; then
+  if [[ "$OIDA_PACKAGE_OUT" != /* || -e "$OIDA_PACKAGE_OUT" ]]; then
+    echo "OIDA_PACKAGE_OUT must be a fresh absolute directory" >&2
+    exit 1
+  fi
+  mkdir -p "$OIDA_PACKAGE_OUT"
+  DIST_DIR="$OIDA_PACKAGE_OUT"
+fi
 PACKAGE_DIR="$DIST_DIR/package"
 APP_BUNDLE="$PACKAGE_DIR/$APP_NAME.app"
 APP_CONTENTS="$APP_BUNDLE/Contents"
