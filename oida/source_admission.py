@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import datetime
 from typing import Any, Literal
 
@@ -49,11 +50,14 @@ class SourceAdmission(BaseModel):
         if self.raw_audio_policy != raw_audio_policy:
             raise ValueError("source admission and effective raw_audio_policy disagree")
 
+    def check_duration(self, duration: float) -> None:
+        if not math.isfinite(duration) or not 0 < duration <= self.max_window_s:
+            raise ValueError("source exceeds the declared bounded window or duration is unknown")
+
     def receipt(self, segment: AudioSegment) -> dict[str, Any]:
         # Inspect the admitted file, never infer hardware bandwidth from its rate.
         duration = float(segment.metadata["dsp"]["durationSeconds"])
-        if duration > self.max_window_s:
-            raise ValueError("source exceeds the declared bounded window")
+        self.check_duration(duration)
         return {
             "contract": "oida/source-admission/v1",
             **self.model_dump(),

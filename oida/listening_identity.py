@@ -160,7 +160,14 @@ class ListeningIdentityStore:
             truncated=truncated,
         )
 
-    def save(self, text: str, *, expected_sha256: str | None = None) -> str:
+    def _document_revision(self) -> str:
+        with self.path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+
+    def save(
+        self, text: str, *, expected_sha256: str | None = None,
+        expected_document_sha256: str | None = None,
+    ) -> str:
         if not isinstance(text, str):
             raise ValueError(f"{LISTENING_IDENTITY_FILENAME} must be text")
         if len(text) > MAX_LISTENING_IDENTITY_CHARS:
@@ -174,21 +181,32 @@ class ListeningIdentityStore:
             text.encode("utf-8")
         except UnicodeEncodeError as exc:
             raise ValueError(f"{LISTENING_IDENTITY_FILENAME} must be valid UTF-8 text") from exc
-        if expected_sha256 is not None and not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256):
-            raise ValueError("expected LISTENING.md revision must be a 64-character SHA-256 digest")
+        for revision in (expected_sha256, expected_document_sha256):
+            if revision is not None and not re.fullmatch(r"[0-9a-fA-F]{64}", revision):
+                raise ValueError("expected LISTENING.md revision must be a 64-character SHA-256 digest")
         with self._lock:
-            if expected_sha256 is not None:
-                current = self.snapshot().sha256 or ""
-                if not hmac.compare_digest(expected_sha256.lower(), current):
-                    raise ListeningIdentityConflict(
-                        "LISTENING.md changed after it was read; reload it before saving"
-                    )
+            current = self.snapshot()
+            if current.truncated:
+                raise ListeningIdentityConflict(
+                    "LISTENING.md exceeds the editor limit. Edit the full document on disk."
+                )
+            if (expected_sha256 and not hmac.compare_digest(
+                expected_sha256.lower(), current.sha256 or ""
+            )) or (expected_document_sha256 and not hmac.compare_digest(
+                expected_document_sha256.lower(), self._document_revision()
+            )):
+                raise ListeningIdentityConflict(
+                    "LISTENING.md changed after it was read; reload it before saving"
+                )
             atomic_write_text(self.path, text)
         return text
 
     def status(self) -> dict[str, Any]:
-        snapshot = self.snapshot()
+        with self._lock:
+            snapshot = self.snapshot()
+            document_revision = self._document_revision()
         return {
+            "document_sha256": document_revision,
             "contract": LISTENING_IDENTITY_CONTRACT,
             "filename": LISTENING_IDENTITY_FILENAME,
             "path": str(self.path),

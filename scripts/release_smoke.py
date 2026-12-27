@@ -5,7 +5,8 @@ import argparse
 import json
 import os
 import plistlib
-import re
+import tempfile
+import wave
 import sys
 import urllib.error
 import urllib.parse
@@ -80,7 +81,7 @@ def main() -> int:
     parser.add_argument("--app", type=Path, default=repo_root / "apps/macos/dist/oida.app")
     parser.add_argument("--archive", type=Path, default=repo_root / "apps/macos/dist/oida-macos-unsigned.zip")
     parser.add_argument("--expect-profile", help="Fail if the daemon reports a different runtime profile.")
-    parser.add_argument("--mutating", action="store_true", help="Create and clean up one prompt record through /generation/prompt.")
+    parser.add_argument("--mutating", action="store_true", help="Check a private synthetic listening and transient generation prompt on a local owner.")
     args = parser.parse_args()
 
     result = CheckResult()
@@ -195,57 +196,34 @@ def check_daemon_security(server: str, result: CheckResult) -> None:
 
 
 def smoke_generation_prompt(server: str, repo_root: Path, result: CheckResult) -> None:
-    payload = {
-        "event": {
-            "id": "evt_release_smoke",
-            "source": {"type": "file", "label": "release-smoke.wav"},
-            "segment": {"duration_ms": 1000, "data_ref": {"kind": "path", "uri": "release-smoke.wav"}},
-            "aggregate": {
-                "title": "Release smoke",
-                "short_summary": "A synthetic release-check event for prompt derivation.",
-                "signal_facts": ["No raw audio is required for this prompt-only check."],
-                "warnings": ["This event is synthetic."],
-            },
-            "routes": [{"route_id": "signal-health", "summary": "synthetic stable signal"}],
-            "features": {"duration_s": 1.0, "rmsDbfs": -24.0},
-            "tags": ["release-smoke"],
-            "privacy_mode": "session",
-            "raw_audio_policy": "external_ref",
-        },
-        "intent": "variation",
-        "adapter": "prompt_only",
-        "generate": False,
-    }
+    if not is_loopback_server(server):
+        result.fail("private listening smoke requires a local daemon")
+        return
     try:
-        record = post_json(server, "/generation/prompt", payload)
+        with tempfile.TemporaryDirectory(prefix="oida-signal-") as tmp:
+            path = Path(tmp) / "synthetic.wav"
+            with wave.open(str(path), "wb") as output:
+                output.setparams((1, 2, 16000, 0, "NONE", ""))
+                output.writeframes(bytes(32000))
+            listening = post_json(server, "/gateway/listen", {
+                "path": str(path), "route_preset": "signal", "response_mode": "full",
+                "privacy_mode": "incognito", "ephemeral_delivery": True,
+                "consent_granted": True, "raw_audio_policy": "not_stored", "remember": False,
+            })
+            if listening.get("retention_allowed") is not False or not listening.get("listening_event"):
+                result.fail("owner did not issue a private listening")
+                return
+            record = post_json(server, "/generation/prompt", {
+                "event": listening["listening_event"], "intent": "variation",
+                "adapter": "prompt_only", "generate": False,
+            })
+        if (record.get("status") == "prompt_ready" and record.get("persistent") is False
+                and record.get("source_event_id") == listening["listening_event"]["id"]):
+            result.ok("private signal and prompt completed without retention")
+        else:
+            result.fail("unexpected retention or invalid listening receipt")
     except urllib.error.URLError as exc:
-        result.fail(f"mutating prompt smoke failed: {exc}")
-        return
-
-    generation_id = str(record.get("id") or "")
-    if record.get("status") == "prompt_ready" and generation_id.startswith("gen_"):
-        result.ok("mutating prompt smoke returned prompt_ready")
-    else:
-        result.fail(f"unexpected prompt smoke payload: {record}")
-        return
-
-    # GenerationStore writes under the daemon's data dir, not the repo root.
-    data_dir_env = os.environ.get("OIDA_DATA_DIR") or os.environ.get("HMM_DATA_DIR") or os.environ.get("AEAR_DATA_DIR")
-    record_name = f"{safe_id(generation_id)}.json"
-    candidates = [
-        Path(data_dir_env).expanduser() if data_dir_env else None,
-        Path.home() / "Library/Application Support/oida",
-        repo_root,
-    ]
-    record_path = next(
-        (base / "generations/records" / record_name for base in candidates if base and (base / "generations/records" / record_name).exists()),
-        None,
-    )
-    if record_path:
-        record_path.unlink()
-        result.ok("mutating prompt smoke record cleaned up")
-    else:
-        result.warn(f"could not find prompt smoke record for cleanup: {record_name}")
+        result.fail(f"private prompt smoke failed: {exc}")
 
 
 def check_app_bundle(app_path: Path, result: CheckResult) -> None:
@@ -338,10 +316,6 @@ def post_json(server: str, path: str, payload: dict[str, Any]) -> dict[str, Any]
     )
     with urllib.request.urlopen(request, timeout=20) as response:  # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
         return json.loads(response.read())
-
-
-def safe_id(value: str) -> str:
-    return re.sub(r"[^A-Za-z0-9._-]+", "-", value).strip("-") or "generation"
 
 
 def is_loopback_server(server: str) -> bool:

@@ -14,6 +14,7 @@ let package = Package(
         .executableTarget(
             name: "OidaMacOS",
             path: "Sources/OidaMacOS"
-        )
+        ),
+        .testTarget(name: "OidaMacOSTests", dependencies: ["OidaMacOS"])
     ]
 )

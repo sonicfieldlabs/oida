@@ -656,19 +656,10 @@ class ServerSecurityTests(unittest.TestCase):
             ),
         ):
             client = TestClient(create_app(profile="stub"), base_url="http://127.0.0.1")
-            source_event = {
-                "id": "evt_source",
-                "source": {"type": "file", "label": "source.wav"},
-                "segment": {
-                    "duration_ms": 1000,
-                    "data_ref": {"kind": "path", "uri": "source.wav"},
-                },
-                "aggregate": {"title": "Source", "short_summary": "A source sound."},
-                "routes": [],
-                "features": {},
-                "privacy_mode": "session",
-                "raw_audio_policy": "external_ref",
-            }
+            source_event = client.post("/gateway/listen", json={
+                "path": str(_write_tone(Path(tmp) / "source.wav")),
+                "route_preset": "signal", "response_mode": "full",
+            }).json()["listening_event"]
             generation = client.post(
                 "/generation/prompt", json={"event": source_event}
             ).json()

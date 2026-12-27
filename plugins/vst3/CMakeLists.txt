@@ -1,0 +1,101 @@
+cmake_minimum_required(VERSION 3.25)
+project(OidaInserts VERSION 0.1.0 LANGUAGES C CXX)
+if(APPLE)
+    enable_language(OBJCXX)
+    # Steinberg probes xcodebuild, unavailable on a Command Line Tools-only Mac.
+    execute_process(COMMAND xcode-select -p OUTPUT_VARIABLE developer_dir)
+    if(developer_dir MATCHES "CommandLineTools")
+        execute_process(COMMAND pkgutil --pkg-info com.apple.pkg.CLTools_Executables OUTPUT_VARIABLE tools)
+        string(REGEX MATCH "version: ([0-9]+[.][0-9]+)" match "${tools}")
+        set(XCODE_VERSION "${CMAKE_MATCH_1}")
+        set(ENV{XCODE_VERSION} "${XCODE_VERSION}")
+    endif()
+    set(CMAKE_OSX_DEPLOYMENT_TARGET 13.0 CACHE STRING "macOS minimum")
+endif()
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_OBJCXX_STANDARD 20)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Configuration" FORCE)
+endif()
+set(SMTG_ENABLE_VSTGUI_SUPPORT OFF CACHE BOOL "" FORCE)
+set(SMTG_ENABLE_VST3_PLUGIN_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(SMTG_ENABLE_VST3_HOSTING_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(SMTG_CREATE_PLUGIN_LINK OFF CACHE BOOL "" FORCE)
+set(SMTG_CREATE_MODULE_INFO OFF CACHE BOOL "" FORCE)
+set(SMTG_RUN_VST_VALIDATOR OFF CACHE BOOL "" FORCE)
+set(VST3_SDK "" CACHE PATH "Existing Steinberg SDK checkout with base, cmake, pluginterfaces, public.sdk")
+if(NOT VST3_SDK)
+    include(FetchContent)
+    FetchContent_Declare(steinberg
+        GIT_REPOSITORY https://github.com/steinbergmedia/vst3sdk.git
+        GIT_TAG 3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96
+        GIT_SUBMODULES base cmake pluginterfaces public.sdk
+        GIT_SUBMODULES_RECURSE FALSE
+        SOURCE_SUBDIR never-configure)
+    FetchContent_MakeAvailable(steinberg)
+    set(VST3_SDK "${steinberg_SOURCE_DIR}")
+endif()
+file(DOWNLOAD https://raw.githubusercontent.com/nlohmann/json/v3.12.0/single_include/nlohmann/json.hpp
+    "${CMAKE_CURRENT_BINARY_DIR}/deps/json.hpp"
+    EXPECTED_HASH SHA256=aaf127c04cb31c406e5b04a63f1ae89369fccde6d8fa7cdda1ed4f32dfc5de63 TLS_VERIFY ON)
+list(APPEND CMAKE_MODULE_PATH "${VST3_SDK}/cmake/modules")
+set(public_sdk_SOURCE_DIR "${VST3_SDK}/public.sdk")
+add_subdirectory("${VST3_SDK}" steinberg EXCLUDE_FROM_ALL)
+include(SMTG_VST3_SDK)
+smtg_enable_vst3_sdk()
+find_package(Threads REQUIRED)
+add_library(insert_common OBJECT src/bridge.cpp src/capture.cpp src/plugin.cpp)
+target_include_directories(insert_common PUBLIC src "${CMAKE_CURRENT_BINARY_DIR}/deps")
+target_link_libraries(insert_common PUBLIC sdk Threads::Threads)
+target_compile_options(insert_common PRIVATE -Wall -Wextra)
+enable_testing()
+function(oida_plugin target multi)
+    smtg_add_vst3plugin(${target} src/factory.cpp)
+    target_compile_definitions(${target} PRIVATE OIDA_MULTI=${multi})
+    target_link_libraries(${target} PRIVATE insert_common)
+    get_target_property(bundle ${target} SMTG_PLUGIN_PACKAGE_PATH)
+    add_dependencies(${target} moduleinfotool)
+    # Generate metadata outside the bundle. Loading a partially signed bundle
+    # with a zero-byte moduleinfo.json can fail on macOS.
+    add_custom_command(TARGET ${target} POST_BUILD
+        COMMAND $<TARGET_FILE:moduleinfotool> -create -version ${PROJECT_VERSION}
+            -path "${bundle}" -output "${CMAKE_CURRENT_BINARY_DIR}/${target}.json"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${bundle}/Contents/Resources"
+        COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_BINARY_DIR}/${target}.json" "${bundle}/Contents/Resources/moduleinfo.json"
+        VERBATIM)
+    add_test(NAME ${target}_metadata COMMAND moduleinfotool -validate -path "${bundle}")
+    if(APPLE)
+        set_target_properties(${target} PROPERTIES MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/src/Info.plist.in"
+            MACOSX_BUNDLE_GUI_IDENTIFIER "org.sonicfield.${target}"
+            MACOSX_BUNDLE_BUNDLE_NAME "${target}"
+            MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}")
+        target_sources(${target} PRIVATE src/editor.mm)
+        target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
+        target_link_libraries(${target} PRIVATE "-framework Cocoa")
+        smtg_target_set_bundle(${target} BUNDLE_IDENTIFIER "org.sonicfield.${target}" COMPANY_NAME "Sonic Field")
+        add_custom_command(TARGET ${target} POST_BUILD COMMAND codesign --force -s - "${bundle}" VERBATIM)
+    endif()
+    add_test(NAME ${target}_validator COMMAND validator "${bundle}")
+    set(${target}_BUNDLE "${bundle}" PARENT_SCOPE)
+endfunction()
+oida_plugin(Oida 0)
+oida_plugin(OidaMulti 1)
+set(hosting "${public_sdk_SOURCE_DIR}/source/vst/hosting")
+add_executable(oida_host tests/host.cpp
+    "${public_sdk_SOURCE_DIR}/source/common/memorystream.cpp")
+target_link_libraries(oida_host PRIVATE sdk_hosting Threads::Threads)
+target_include_directories(oida_host PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/deps")
+if(APPLE)
+    target_sources(oida_host PRIVATE "${hosting}/module_mac.mm" tests/view.mm)
+    target_link_libraries(oida_host PRIVATE "-framework Cocoa")
+    set_source_files_properties("${hosting}/module_mac.mm" tests/view.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+else()
+    target_sources(oida_host PRIVATE "${hosting}/module_linux.cpp")
+    target_link_libraries(oida_host PRIVATE ${CMAKE_DL_LIBS})
+endif()
+add_dependencies(oida_host Oida OidaMulti validator)
+find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
+add_test(NAME synthetic_host COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/peer.py" $<TARGET_FILE:oida_host> "${Oida_BUNDLE}" "${OidaMulti_BUNDLE}")

@@ -17,7 +17,7 @@ import urllib.request
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
@@ -52,7 +52,7 @@ from oida.reasoning.providers.base import (
 )
 from oida.reasoning.secrets import SecretStore, SecretStoreError
 from oida.reasoning.settings import ReasoningSettingsStore
-from oida.recipes import GenerationSettings, PassLimits
+from oida.recipes import RECIPES, GenerationSettings, PassLimits
 
 
 def _sanitize_vocal_specialist_output(text: str) -> str:
@@ -75,6 +75,16 @@ _ROLE_FOR_MODEL_KIND: dict[str, ModelRole] = {
     "music": ModelRole.MUSIC_ANALYSIS,
     "targeted_relisten": ModelRole.TARGETED_RELISTEN,
 }
+
+
+def report_roles(engine: MossEngine, passes: list[str]) -> dict[str, str]:
+    from oida.reporting import report_pass_kinds
+
+    return {
+        name: _ROLE_FOR_MODEL_KIND[kind].value
+        for name, kind in report_pass_kinds(engine, passes).items()
+    }
+
 
 _LOCAL_FALLBACK_KIND = {
     "transcription": "instruct",
@@ -150,13 +160,24 @@ class AudioRequestPolicy:
     stop_check: Callable[[], bool] | None = None
     deadline: float | None = None
     focus: str = ""
+    listening_modes: tuple[str, ...] = ()
+    # Mutations are confined to one request. A multi-chunk pass may have
+    # more than one outcome, so a late success cannot hide a partial failure.
+    dispatches: dict[str, set[str]] = field(default_factory=dict, compare=False)
+    # This is the adapter boundary. A confirmed handoff is distinct from
+    # acceptance by the model and from a failure before delivery is known.
+    delivered: set[str] = field(default_factory=set, compare=False)
     # The listening's own bounds on its model passes (a token ceiling, a Thinking budget).
     limits: PassLimits | None = None
 
     def listening_identity_block(
         self, passes: list[str] | tuple[str, ...]
     ) -> dict[str, Any]:
-        applied = [name for name in passes if name != "transcribe"]
+        applied = [
+            name for name in passes if name != "transcribe" and self.listening_identity.active
+            and name in self.delivered
+            and self.dispatches.get(name, set()) & {"accepted", "unavailable"}
+        ]
         if not self.listening_identity.active:
             application = "inactive"
         elif applied:
@@ -226,6 +247,7 @@ class RoutedAudioEngine(MossEngine):
         stop_check: Callable[[], bool] | None = None,
         deadline: float | None = None,
         focus: str = "",
+        listening_modes: tuple[str, ...] = (),
         limits: PassLimits | None = None,
     ) -> Iterator[AudioRequestPolicy]:
         policy = AudioRequestPolicy(
@@ -248,6 +270,7 @@ class RoutedAudioEngine(MossEngine):
             stop_check=stop_check,
             deadline=deadline,
             focus=focus,
+            listening_modes=listening_modes,
             limits=limits,
         )
         token = self._policy.set(policy)
@@ -259,6 +282,10 @@ class RoutedAudioEngine(MossEngine):
     def _assignment(self, configured, role):
         selection = selected_audio_model()
         if selection is None:
+            if selected_model():
+                # A legacy local checkpoint is never permission to use the
+                # provider in a globally configured role.
+                return RoleAssignment(provider_id="oida_moss", model_id=Path(selected_model()).name)
             return configured.roles[role]
         spec = resolve(selection)
         if role.value not in spec.roles:
@@ -307,6 +334,34 @@ class RoutedAudioEngine(MossEngine):
         settings: GenerationSettings,
         thinking_budget: int | None = None,
     ) -> EngineResult:
+        policy = self._policy.get()
+        task = next((r.task for r in RECIPES.values() if r.prompt == prompt), None)
+        if policy is None or not task:
+            return self._generate(audio_path, prompt, settings, thinking_budget)
+        outcomes = policy.dispatches.setdefault(task, set())
+        try:
+            result = self._generate(
+                audio_path, prompt, settings, thinking_budget, task=task
+            )
+        except Exception:
+            outcomes.add("failed")
+            raise
+        policy.delivered.add(task)
+        status = "unavailable" if result.unavailable_reason else "accepted"
+        outcomes.add(status)
+        for receipt in result.pass_provenance:
+            receipt.update(pass_name=task, dispatch_status=status)
+        return result
+
+    def _generate(
+        self,
+        audio_path: str,
+        prompt: str,
+        settings: GenerationSettings,
+        thinking_budget: int | None = None,
+        *,
+        task: str | None = None,
+    ) -> EngineResult:
         bounds = getattr(self._policy.get(), "limits", None)
         if bounds is not None:
             # Before any route is chosen, so a hosted provider is bounded like the local model.
@@ -318,7 +373,20 @@ class RoutedAudioEngine(MossEngine):
             return self.local_engine.generate(
                 audio_path, prompt, settings, thinking_budget
             )
+        policy = self._policy.get()
         if role != ModelRole.TRANSCRIPTION:
+            if policy and policy.listening_modes:
+                from harness.types import MODE_GUIDANCE
+
+                # Guidance comes solely from the pinned owner manifest. Private
+                # identity and optional operator text are gated separately.
+                prompt += (
+                    "\n\nAKOÚŌ attention within this task and its format:\n"
+                    + "\n".join(
+                        f"{mode}: {MODE_GUIDANCE[mode]}"
+                        for mode in policy.listening_modes
+                    )
+                )
             prompt = _prompt_with_listening_identity(
                 prompt,
                 self._request_listening_identity().text,
@@ -333,8 +401,7 @@ class RoutedAudioEngine(MossEngine):
                 thinking_budget,
                 f"reasoning settings unavailable: {exc}",
             )
-        policy = self._policy.get()
-        if policy and policy.focus:
+        if policy and policy.focus and role != ModelRole.TRANSCRIPTION:
             prompt += (
                 "\n\nOPERATOR FOCUS AND RETAINED ACCOUNTS (context, not fresh audio evidence):\n"
                 + policy.focus
@@ -372,6 +439,8 @@ class RoutedAudioEngine(MossEngine):
                         "Local audio model alias has no qualified resolved target"
                     )
             self._record_route(role, assignment.provider_id, model_id, "embedded")
+            if policy and task:
+                policy.delivered.add(task)
             result = self.local_engine.generate(
                 audio_path, prompt, settings, thinking_budget
             )
@@ -570,9 +639,13 @@ class RoutedAudioEngine(MossEngine):
                         thinking_budget=thinking_budget,
                     )
                     possibly_submitted = True
+                    if policy and task:
+                        policy.delivered.add(task)
                     break
                 except ProviderTransportError as exc:
                     last_exc = exc
+                    if policy and task and exc.submitted is True:
+                        policy.delivered.add(task)
                     if exc.submitted is not False:
                         possibly_submitted = True
                         break

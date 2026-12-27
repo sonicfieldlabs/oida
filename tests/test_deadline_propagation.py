@@ -9,6 +9,7 @@ deadline sent by the caller is honoured while waiting, before generating and dur
 from __future__ import annotations
 
 import time
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -66,15 +67,19 @@ def test_a_deadline_reaches_the_generation_as_max_time(loaded):  # noqa: F811
     assert result.pass_provenance[0]["generation"]["deadline_bound"] is True
 
 
-def test_a_generation_stopped_by_the_deadline_is_discarded(loaded):  # noqa: F811
+def test_a_generation_stopped_by_the_deadline_is_discarded(loaded, monkeypatch):  # noqa: F811
     engine, _, _ = loaded
     model, _ = engine._load_pair("x")
-    deadline = time.time() + 2
+    # Keep cold imports and preprocessing outside the simulated generation budget.
+    now = time.time()
+    deadline = now + 30
+    clock = SimpleNamespace(time=lambda: now, perf_counter=time.perf_counter)
+    monkeypatch.setattr("oida.engine_mps.time", clock)
 
     def generate(**kwargs):
-        # transformers' max_time: stop when the time is up, without an end-of-sequence token.
-        while time.time() < deadline:
-            time.sleep(0.02)
+        nonlocal now
+        assert kwargs["max_time"] == 30
+        now += kwargs["max_time"]  # Stop without an end-of-sequence token.
         return np.ones((1, 6), dtype=int)
 
     model.generate = generate

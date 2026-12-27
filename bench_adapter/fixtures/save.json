@@ -1,0 +1,94 @@
+{
+  "result": {
+    "command": "/tech",
+    "object_listened_to": "ed59c7ac880b4196ac0c40e54039026f",
+    "input_type": "audio_file",
+    "skills_called": [
+      "akouo-router",
+      "signal-inspection-listening"
+    ],
+    "execution_order": [
+      "akouo-router",
+      "signal-inspection-listening"
+    ],
+    "outputs": [
+      {
+        "object_listened_to": "ed59c7ac880b4196ac0c40e54039026f",
+        "input_type": "model_output",
+        "listening_mode": "signal-inspection-listening",
+        "listening_claims": {
+          "heard": [],
+          "measured": [
+            {
+              "statement": "RMS level is approx -36.5 dBFS.",
+              "confidence": "medium",
+              "source": "dsp"
+            }
+          ],
+          "inferred": [],
+          "interpreted": [],
+          "speculative": [],
+          "undetermined": []
+        },
+        "what_appears": [
+          "RMS level is approx -36.5 dBFS."
+        ],
+        "what_remains_hidden": [
+          "Blind projection. Only selected DSP measurements are included."
+        ],
+        "mediations": {
+          "technical": [],
+          "cultural": [],
+          "spatial": [],
+          "bodily": [],
+          "archival": [],
+          "computational": []
+        },
+        "risks": {
+          "hallucination": [],
+          "over_identification": [],
+          "cultural_flattening": [],
+          "forensic_overreach": [],
+          "source_confusion": [],
+          "aesthetic_overstatement": []
+        },
+        "main_reading": "Blind projection. Only selected DSP measurements are included.",
+        "alternative_reading": "",
+        "recommended_next_mode": "transductive-media-listening"
+      }
+    ],
+    "synthesis": "Blind projection. Only selected DSP measurements are included.",
+    "claim_summary": {
+      "heard": [],
+      "measured": [
+        {
+          "statement": "RMS level is approx -36.5 dBFS.",
+          "confidence": "medium",
+          "source": "dsp"
+        }
+      ],
+      "inferred": [],
+      "interpreted": [],
+      "speculative": [],
+      "undetermined": []
+    },
+    "risks": [
+      "Blind projection. Only selected DSP measurements are included."
+    ],
+    "recommended_next_mode": "transductive-media-listening"
+  },
+  "input": {
+    "objectName": "ed59c7ac880b4196ac0c40e54039026f",
+    "inputType": "audio_file",
+    "prompt": ""
+  },
+  "model": {
+    "id": "oida-dsp",
+    "provider": "local",
+    "modality": "signal-measurement"
+  },
+  "agent": {
+    "id": "oida",
+    "type": "local-oida"
+  }
+}

@@ -6,9 +6,12 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Query
 
 from harness.akouo.command import build_harness_output
+from oida.retention import has_full_event, may_retain
 from oida.akouo_skills import route_preset
 from oida.listening import listening_event_dict
-from oida.reporting import ALL_MOSS_PASSES, forbidden_topics_for_text, qa, think
+from oida.reasoning.audio_router import report_roles
+from oida.routes.listening_plan import attach_plan_receipt, plan_for_report, validate_skills
+from oida.reporting import forbidden_topics_for_text, qa, think
 from oida.reportschema import dump_model
 from oida.route_comparison import compare_route_events
 from oida.routes.helpers import (
@@ -16,6 +19,7 @@ from oida.routes.helpers import (
     _privacy_mode,
     _require_existing_path,
 )
+from oida.routes.perception_policy import legacy_perception, legacy_report
 from oida.routes.models import (
     specialist_listen,
     GenerationPromptRequest,
@@ -44,6 +48,27 @@ def build_router(ctx) -> APIRouter:
     prepare_covenant_perception = ctx.prepare_covenant_perception
     remember_event = ctx.remember_event
 
+    def retain(mode):
+        return may_retain(mode, covenant_store.engine(), incognito=background.config.incognito)
+
+    def verified_event(supplied, *, transient=False):
+        if not has_full_event(supplied):
+            raise HTTPException(400, "A full listening event with explicit privacy is required")
+        if supplied["privacy_mode"] == "incognito":
+            if transient:
+                # Pure, non-persisting transform. Never use this body as write authority.
+                return apply_current_conversation_covenant(supplied)
+            raise HTTPException(423, "Incognito listening cannot be remembered")
+        known = ctx.find_listening_event(supplied["id"], include_conversations=False)
+        if not known or not has_full_event(known) or any(
+            supplied.get(key) != known.get(key)
+            for key in ("created_at", "privacy_mode", "raw_audio_policy", "aggregate", "routes")
+        ):
+            raise HTTPException(409, "Listening unavailable or changed at this owner")
+        if not retain(known["privacy_mode"]):
+            raise HTTPException(423, "Memory withheld by current policy")
+        return apply_current_conversation_covenant(known)
+
     @router.post("/generation/prompt")
     def generation_prompt_endpoint(req: GenerationPromptRequest) -> dict[str, object]:
         event = dict(req.event) if isinstance(req.event, dict) else None
@@ -54,8 +79,10 @@ def build_router(ctx) -> APIRouter:
                 status_code=400, detail="generation prompt requires a listening event"
             )
         try:
+            event = verified_event(event, transient=True)
             return generations.create_prompt(
                 event,
+                allow_retention=retain(event.get("privacy_mode")),
                 intent=req.intent,
                 prompt=req.prompt,
                 negative_prompt=req.negative_prompt,
@@ -94,15 +121,22 @@ def build_router(ctx) -> APIRouter:
             preset = route_preset(req.route_preset)
             output_path = _require_existing_path(req.path)
             privacy_mode = _privacy_mode(req.privacy_mode)
-            covenant_engine, passes, covenant_rules_applied = (
+            covenant_engine, passes, covenant_rules_applied, recheck = (
                 prepare_covenant_perception(
                     output_path,
                     source_type="generated",
                     passes=preset.moss_passes,
+                    consent_granted=req.consent_granted,
                 )
             )
             covenant_withheld: list[dict[str, object]] = []
+            validate_skills(req, preset.id)
+            roles = report_roles(engine, passes)
+            plan, modes = plan_for_report(req, preset)
             with engine.request_policy(
+                listening_modes=modes,
+                source_type="generated",
+                stop_check=recheck,
                 privacy_mode=privacy_mode,
                 covenant_engine=covenant_engine,
                 covenant_block=(
@@ -129,7 +163,7 @@ def build_router(ctx) -> APIRouter:
                 )
                 covenant_withheld.extend(perception_withheld)
             command_output = build_harness_output(
-                perception_dict, command=preset.akouo_command
+                perception_dict, command=preset.akouo_command, planned=plan
             )
             if covenant_engine is not None:
                 command_output, claim_withheld = covenant_engine.redact_command_output(
@@ -149,12 +183,14 @@ def build_router(ctx) -> APIRouter:
                 # the account's title. Never stored: the block above is a digest.
                 identity_text=audio_policy.listening_identity.text,
             )
+            attach_plan_receipt(event, req, preset, roles, audio_policy)
             if covenant_engine is not None:
                 event["covenant"] = covenant_engine.event_block(
                     rules_applied=covenant_rules_applied,
                     withheld=covenant_withheld,
                 )
             event = memory.enrich_event(event)
+            recheck()
             trace = None
             memory_refusal = (
                 covenant_engine.forbids_retention("memory")
@@ -165,7 +201,7 @@ def build_router(ctx) -> APIRouter:
                 event.setdefault("covenant", {}).setdefault("withheld", []).append(
                     {"rule": "do_not_retain", "subject": "memory", "count": 1}
                 )
-            elif req.remember and privacy_mode != "incognito":
+            elif req.remember and retain(privacy_mode):
                 trace = memory.remember(
                     event,
                     tags=["generation", f"source-{generation.get('source_event_id')}"],
@@ -180,16 +216,18 @@ def build_router(ctx) -> APIRouter:
                 min_abs_signal_delta=0.0,
                 changed_only=False,
             )
+            recheck()
             stored = generations.attach_relisten(
                 req.generation_id,
                 output_path=str(output_path),
                 generated_event=event,
                 route_comparison=route_comparison,
-                persist=privacy_mode != "incognito",
+                persist=retain(privacy_mode) and not memory_refusal,
             )
-            background.finish_action(event)
+            background.finish_action(event if retain(privacy_mode) and not memory_refusal else None)
             return {
                 "generation": stored,
+                "retention_allowed": retain(privacy_mode) and not memory_refusal,
                 "trace": trace,
                 "listening_event": event,
                 "perception_report": perception_dict,
@@ -218,14 +256,14 @@ def build_router(ctx) -> APIRouter:
                 "forbidden_topics_triggered": forbidden,
             }
         try:
-            path = _require_existing_path(req.path)
-            result, engine_result = qa(
-                engine,
-                str(path),
-                req.question,
-                req.thinking_budget,
-                context=req.context,
-            )
+            with legacy_perception(ctx, req, "qa") as (path, *_):
+                result, engine_result = qa(
+                    engine,
+                    path,
+                    req.question,
+                    req.thinking_budget,
+                    context=req.context,
+                )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {
@@ -250,10 +288,10 @@ def build_router(ctx) -> APIRouter:
                 "forbidden_topics_triggered": forbidden,
             }
         try:
-            path = _require_existing_path(req.path)
-            result, engine_result = think(
-                engine, str(path), req.instruction, req.thinking_budget
-            )
+            with legacy_perception(ctx, req, "think") as (path, *_):
+                result, engine_result = think(
+                    engine, path, req.instruction, req.thinking_budget
+                )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {
@@ -267,24 +305,10 @@ def build_router(ctx) -> APIRouter:
         if req.specialist:
             return specialist_listen(ctx, req, req.specialist, "Report observations, time references and uncertainty.")
         try:
-            with engine.request_policy(
-                privacy_mode="ephemeral",
-                covenant_engine=covenant_store.engine(),
-            ) as audio_policy:
-                result = ctx.server.report(
-                    engine,
-                    req.path,
-                    req.profile,
-                    chunk_seconds=config.moss_chunk_seconds,
-                    overlap_seconds=_chunk_overlap(config),
-                )
+            payload, _, identity = legacy_report(ctx, req, req.profile)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        payload = ctx.server.report_to_dict(result)
-        payload["listening_identity"] = audio_policy.listening_identity_block(
-            ALL_MOSS_PASSES
-        )
-        return payload
+        return {**payload, "listening_identity": identity}
 
     @router.get("/memory")
     def memory_list_endpoint(
@@ -350,7 +374,7 @@ def build_router(ctx) -> APIRouter:
 
     @router.post("/memory/remember")
     def memory_remember_endpoint(req: MemoryRememberRequest) -> dict[str, object]:
-        event = dict(req.event)
+        event = verified_event(dict(req.event))
         return remember_event(
             event,
             user_notes=req.user_notes,
@@ -363,6 +387,8 @@ def build_router(ctx) -> APIRouter:
     def memory_human_listening_endpoint(
         req: HumanListeningRememberRequest,
     ) -> dict[str, object]:
+        if not retain("saved"):
+            raise HTTPException(423, "Memory withheld by current policy")
         from oida.akousma_bridge import build_human_response_akousma, persist_akousma
 
         store = None

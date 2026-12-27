@@ -7,15 +7,13 @@
  *            already heard before the trigger.
  *   future — the listen button records the next N seconds, then stops.
  * Either way the capture is encoded to WAV on the device and posted to
- * /remote/listen, where the daemon runs the full listening pipeline, keeps
- * the sound, writes the akousma into the shared store, and answers with the
- * listening event rendered below.
+ * /remote/listen. Check the returned outcome and actual storage receipts.
  */
 
 const $ = (id) => document.getElementById(id);
 
 const state = {
-  direction: "past",
+  direction: "future",
   seconds: 30,
   armed: false,          // past mode: ring buffer live
   busy: false,           // capturing or uploading
@@ -23,7 +21,31 @@ const state = {
   armedAt: null,
   history: [],
   wakeLock: null,
+  capture: null,
 };
+
+const ownerSession = createOwnerSession(() => {
+  clearPermissions();
+  closeMic();
+  state.armed = false;
+  $("listen").disabled = true;
+  setStatus(OWNER_CHANGED, true);
+});
+
+async function loadPresets() {
+  try {
+    const response = await ownerSession.request("listening/options");
+    if (!response.ok) throw new Error("Listening options unavailable");
+    const options = await response.json();
+    for (const preset of options.route_presets) {
+      if (preset.enabled_by_default === false || ["remember", "recall", "agent-native"].includes(preset.id)) continue;
+      $("preset").appendChild(new Option(preset.name, preset.id, false, preset.id === "basic"));
+    }
+    if (!$("preset").options.length) throw new Error("No supported listening presets.");
+    $("preset").disabled = false;
+    $("listen").disabled = false;
+  } catch (error) { setStatus(error.message, true); }
+}
 
 /* ── ring buffer: the past, bounded ───────────────────────────────────── */
 
@@ -73,15 +95,29 @@ function encodeWav(samples, sampleRate) {
 
 /* ── microphone plumbing (ScriptProcessor: universal incl. iOS Safari) ── */
 
-async function openMic() {
+async function openMic(signal) {
+  signal.throwIfAborted();
   if (!navigator.mediaDevices?.getUserMedia) {
     throw new Error(window.isSecureContext ? "no microphone API in this browser" : "microphone capture requires an operator-managed HTTPS origin");
   }
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
   });
-  const context = new (window.AudioContext || window.webkitAudioContext)();
-  await context.resume();
+  let context;
+  try {
+    signal.throwIfAborted();
+    context = new (window.AudioContext || window.webkitAudioContext)();
+    await context.resume();
+    signal.throwIfAborted();
+    return connectMic(stream, context);
+  } catch (error) {
+    for (const track of stream.getTracks()) track.stop();
+    context?.close().catch(() => {});
+    throw error;
+  }
+}
+
+function connectMic(stream, context) {
   const source = context.createMediaStreamSource(stream);
   const processor = context.createScriptProcessor(4096, 1, 1);
   const audio = { context, stream, source, processor, ring: null, future: null };
@@ -136,14 +172,17 @@ async function keepAwake(on) {
 
 /* ── the two directions ───────────────────────────────────────────────── */
 
-async function armPast() {
-  state.audio = await openMic();
+async function armPast(signal) {
+  state.audio = await openMic(signal);
   state.audio.ring = new Ring(state.seconds, state.audio.context.sampleRate);
   state.armed = true;
   state.armedAt = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
   await keepAwake(true);
+  signal.throwIfAborted();
   $("listen").classList.add("armed");
   $("listen").textContent = "capture";
+  $("disarm").hidden = false;
+  modeNote();
   setStatus(`armed — holding the last ${state.seconds}s, trigger when something has been heard`);
 }
 
@@ -153,25 +192,31 @@ async function disarmPast() {
   closeMic();
   await keepAwake(false);
   $("listen").classList.remove("armed");
-  $("listen").textContent = "listen";
+  $("listen").textContent = "arm past";
+  $("disarm").hidden = true;
+  modeNote();
+  clearPermissions();
   setStatus("the ear is quiet");
 }
 
-async function capturePast() {
+async function capturePast(selection) {
   const ring = state.audio?.ring;
   if (!ring || !ring.filled) { setStatus("nothing in the buffer yet — let it hear for a moment", true); return; }
   const samples = ring.snapshot(state.seconds);
   const heard = (samples.length / ring.sampleRate).toFixed(1);
-  await sendCapture(samples, state.audio.context.sampleRate, { heardSeconds: heard, armedAt: state.armedAt });
+  const armedAt = state.armedAt;
+  await disarmPast();
+  await sendCapture(samples, ring.sampleRate, { heardSeconds: heard, armedAt, selection });
 }
 
-async function captureFuture() {
-  state.audio = await openMic();
+async function captureFuture(selection) {
+  state.audio = await openMic(selection.signal);
   const context = state.audio.context;
   const sampleRate = context.sampleRate;
   const want = Math.ceil(state.seconds * sampleRate);
   $("listen").classList.add("busy");
   await keepAwake(true);
+  selection.signal.throwIfAborted();
   const started = Date.now();
   const ticker = setInterval(() => {
     const left = Math.max(0, state.seconds - (Date.now() - started) / 1000);
@@ -180,8 +225,9 @@ async function captureFuture() {
   }, 250);
   let samples;
   try {
-    const collected = await new Promise((resolve) => {
-      const future = { chunks: [], collected: 0, want, done: () => resolve(future.chunks) };
+    const collected = await new Promise((resolve, reject) => {
+      const future = { chunks: [], collected: 0, want, done: () => resolve(future.chunks),
+        cancel: () => reject(new Error("Capture stopped.")) };
       state.audio.future = future;
     });
     samples = new Float32Array(Math.min(want, collected.reduce((n, c) => n + c.length, 0)));
@@ -199,14 +245,14 @@ async function captureFuture() {
     $("listen").classList.remove("busy");
     $("listen").textContent = "listen";
   }
-  await sendCapture(samples, sampleRate, {});
+  await sendCapture(samples, sampleRate, { selection });
 }
 
 /* ── location + upload ────────────────────────────────────────────────── */
 
-function currentPosition() {
+function currentPosition(enabled) {
   return new Promise((resolve) => {
-    if (!$("use-location").checked || !navigator.geolocation) { resolve(null); return; }
+    if (!enabled || !navigator.geolocation) { resolve(null); return; }
     navigator.geolocation.getCurrentPosition(
       (position) => resolve(position),
       () => resolve(null),
@@ -215,46 +261,53 @@ function currentPosition() {
   });
 }
 
-async function sendCapture(samples, sampleRate, { heardSeconds = null, armedAt = null } = {}) {
+async function sendCapture(samples, sampleRate, { heardSeconds = null, armedAt = null, selection }) {
   if (!samples.length) { setStatus("captured nothing — try again", true); return; }
   state.busy = true;
   $("listen").classList.add("busy");
-  setStatus("asking where you are…");
-  const position = await currentPosition();
+  if (selection.location) setStatus("asking where you are…");
+  const position = await currentPosition(selection.location);
   setStatus(`sending ${(samples.length / sampleRate).toFixed(1)}s to the server ear…`);
   const form = new FormData();
   form.append("file", encodeWav(samples, sampleRate), "remote-capture.wav");
   form.append("direction", state.direction);
   form.append("seconds", String(state.seconds));
-  form.append("route_preset_name", $("preset").value);
+  form.append("route_preset_name", selection.preset);
+  form.append("consent_granted", selection.consent === true ? "true" : "false");
+  form.append("remember", selection.remember === true ? "true" : "false");
   form.append("device", `${navigator.platform || "phone"} browser microphone (remote ear)`);
   if (armedAt) form.append("armed_at", armedAt);
-  if ($("notes").value.trim()) form.append("notes", $("notes").value.trim());
-  if ($("tags").value.trim()) form.append("tags", $("tags").value.trim());
+  if (selection.notes) form.append("notes", selection.notes);
+  if (selection.tags) form.append("tags", selection.tags);
   if (position) {
     form.append("lat", String(position.coords.latitude));
     form.append("lon", String(position.coords.longitude));
     if (position.coords.accuracy) form.append("accuracy_m", String(position.coords.accuracy));
     if (position.coords.altitude != null) form.append("altitude_m", String(position.coords.altitude));
   }
-  if ($("place").value.trim()) form.append("location_label", $("place").value.trim());
+  if (selection.location && selection.place) form.append("location_label", selection.place);
   try {
-    const response = await fetch("remote/listen", { method: "POST", body: form });
+    const response = await ownerSession.request("remote/listen", { method: "POST", body: form, signal: selection.signal });
     if (!response.ok) {
       let detail = response.statusText;
       try { detail = (await response.json()).detail || detail; } catch {}
-      throw new Error(detail);
+      throw new Error(typeof detail === "string" ? detail : detail.reason || detail.message || "Capture refused.");
     }
     const result = await response.json();
+    if (result.outcome !== "listened" || !result.listening_event?.aggregate) {
+      const route = result.route_outcome;
+      setStatus([route?.decisions?.[0]?.reason || "No reading returned.", route?.receipt?.recovery].filter(Boolean).join(" "), true);
+      return;
+    }
     renderResult(result, { heardSeconds, located: Boolean(position) });
-    setStatus(state.armed ? `filed — still armed, holding the last ${state.seconds}s` : "filed");
+    setStatus(result.retention_allowed !== true || result.remote?.akousma_withheld ? "Reading received · retention unconfirmed or withheld"
+      : result.remote?.akousma_id ? "Filed in Akousmata" : "Reading received · no Akousmata record confirmed");
   } catch (error) {
-    setStatus(`the server ear did not answer: ${error.message}`, true);
+    setStatus(error.message, true);
   } finally {
     state.busy = false;
     $("listen").classList.remove("busy");
-    if (!state.armed) $("listen").textContent = "listen";
-    else $("listen").textContent = "capture";
+    $("listen").textContent = state.direction === "past" ? "arm past" : "listen";
   }
 }
 
@@ -286,9 +339,10 @@ function renderResult(result, { heardSeconds, located }) {
   if (heardSeconds) meta.append(el("span", "badge", `${heardSeconds}s heard`));
   meta.append(el("span", "badge", located ? "located" : "no location"));
   for (const tag of (event.tags || []).slice(0, 5)) meta.append(el("span", "badge", tag));
-  if (remote.akousma_id) meta.append(el("span", "badge", "akousma filed"));
+  const retained = result.retention_allowed === true && !remote.akousma_withheld;
+  if (retained && remote.akousma_id) meta.append(el("span", "badge", "akousma filed"));
   if (remote.akousma_error) meta.append(el("span", "badge", "store miss"));
-  if (result.trace?.id) meta.append(el("span", "badge", "remembered"));
+  if (retained && result.trace?.id) meta.append(el("span", "badge", "remembered"));
   if (event.covenant?.id) {
     meta.append(el("span", "badge warn", `under ${event.covenant.name || event.covenant.id}`));
     const withheldCount = (event.covenant.withheld || []).length;
@@ -302,7 +356,7 @@ function renderResult(result, { heardSeconds, located }) {
     for (const fact of facts) list.append(el("li", "", fact));
     body.append(list);
   }
-  if (remote.akousma_id) {
+  if (retained && remote.akousma_id) {
     const link = el("div", "note");
     link.style.marginTop = "8px";
     const anchor = el("a", "", "open the library");
@@ -312,14 +366,16 @@ function renderResult(result, { heardSeconds, located }) {
   }
   $("result").hidden = false;
 
+  if (!retained || !(remote.akousma_id || result.trace?.id)) return;
   state.history.unshift({
     at: new Date().toLocaleTimeString(),
     title: aggregate.title || "listening event",
     direction: remote.direction || state.direction,
   });
+  state.history.length = Math.min(state.history.length, 12);
   const history = $("history-body");
   history.replaceChildren();
-  for (const item of state.history.slice(0, 12)) {
+  for (const item of state.history) {
     const row = el("div", "hist-item");
     row.append(el("div", "", item.title));
     row.append(el("div", "when", `${item.at} · ${item.direction}`));
@@ -329,9 +385,12 @@ function renderResult(result, { heardSeconds, located }) {
 }
 
 function modeNote() {
+  if (!state.armed) $("listen").textContent = state.direction === "past" ? "arm past" : "listen";
+  $("consent-text").textContent = state.direction === "future" ? "Allow this microphone capture and upload"
+    : state.armed ? "Allow one upload of the buffered audio" : "Allow local microphone buffering until capture or stop";
   $("mode-note").textContent = state.direction === "past"
-    ? `past: arm the ear and it holds only the last ${state.seconds}s on the phone; capture takes what was heard before you pressed.`
-    : `future: pressing listen records the next ${state.seconds}s, then sends.`;
+    ? `Arm the phone to hold the last ${state.seconds}s. Confirm again to send one window and stop.`
+    : `Listen records the next ${state.seconds}s, then sends the clip.`;
 }
 
 /* ── wiring ───────────────────────────────────────────────────────────── */
@@ -342,6 +401,7 @@ $("direction").addEventListener("click", async (event) => {
   const next = button.dataset.dir;
   if (next === state.direction) return;
   if (state.armed) await disarmPast();
+  clearPermissions();
   state.direction = next;
   for (const item of $("direction").querySelectorAll("button")) item.classList.toggle("active", item === button);
   modeNote();
@@ -350,6 +410,7 @@ $("direction").addEventListener("click", async (event) => {
 $("seconds").addEventListener("click", async (event) => {
   const button = event.target.closest("button[data-s]");
   if (!button || state.busy) return;
+  clearPermissions();
   state.seconds = Number(button.dataset.s);
   for (const item of $("seconds").querySelectorAll("button")) item.classList.toggle("active", item === button);
   if (state.armed && state.audio) {
@@ -365,23 +426,41 @@ $("seconds").addEventListener("click", async (event) => {
 
 $("listen").addEventListener("click", async () => {
   if (state.busy) return;
+  if (!$("capture-consent").checked) {
+    setStatus("Allow one microphone capture before listening.", true);
+    return;
+  }
+  state.capture = new AbortController();
+  const selection = {
+    signal: state.capture.signal,
+    consent: $("capture-consent").checked === true,
+    location: $("use-location").checked === true,
+    remember: $("remember").checked === true,
+    preset: $("preset").value,
+    notes: $("notes").value.trim(), tags: $("tags").value.trim(), place: $("place").value.trim(),
+  };
+  clearPermissions();
+  state.busy = true;
   try {
     if (state.direction === "future") {
-      await captureFuture();
+      await ownerSession.check();
+      await captureFuture(selection);
       return;
     }
     if (!state.armed) {
-      await armPast();
+      await ownerSession.check();
+      await armPast(selection.signal);
       return;
     }
-    await capturePast();
+    await capturePast(selection);
   } catch (error) {
     setStatus(error.message, true);
     closeMic();
+    await keepAwake(false);
     state.armed = false;
     $("listen").classList.remove("armed", "busy");
     $("listen").textContent = "listen";
-  }
+  } finally { state.busy = false; state.capture = null; }
 });
 
 $("listen").addEventListener("contextmenu", (event) => {
@@ -395,9 +474,18 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
-$("use-location").checked = localStorage.getItem("oida.remote.location") !== "0";
-$("use-location").addEventListener("change", () => {
-  localStorage.setItem("oida.remote.location", $("use-location").checked ? "1" : "0");
+function clearPermissions() {
+  for (const name of ["capture-consent", "remember", "use-location"]) $(name).checked = false;
+}
+$("disarm").addEventListener("click", disarmPast);
+window.addEventListener("pagehide", () => {
+  state.capture?.abort();
+  clearPermissions();
+  state.audio?.future?.cancel();
+  if (state.armed) disarmPast();
+  else closeMic();
 });
 
+clearPermissions();
+loadPresets();
 modeNote();

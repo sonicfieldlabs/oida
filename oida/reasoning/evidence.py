@@ -6,6 +6,7 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
+from harness.types import SPEECH_EVIDENCE
 from oida.reasoning.contracts import EvidenceItem, EvidencePacket, EvidencePermissions
 
 
@@ -491,7 +492,9 @@ def _is_transcript_claim(claim: dict[str, Any]) -> bool:
     source = str(claim.get("source") or "").strip().lower()
     statement = str(claim.get("statement") or "").strip().lower()
     basis = str(claim.get("basis") or "").strip().lower()
-    if claim.get("speech_content") is True or source == "transcript":
+    refs = claim.get("evidence_refs")
+    if (claim.get("speech_content") is True or source == "transcript"
+            or isinstance(refs, list) and SPEECH_EVIDENCE in refs):
         return True
     provenance = f"{source} {basis}"
     if any(

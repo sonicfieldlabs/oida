@@ -1798,9 +1798,21 @@ button.tag:hover, button.tag.active { background: var(--sel); color: var(--ink);
   display: flex; align-items: center; justify-content: space-between; gap: 14px;
 }
 .listening-identity-meta { margin-top: 7px; }
+.listening-identity-meta .settings-note { overflow-wrap: anywhere; color: var(--muted); }
+.listening-identity-editor textarea:read-only { background: var(--well); }
+.listening-identity-save-row .pill-button { flex-shrink: 0; }
 .listening-identity-count { flex: none; color: var(--faint); font: 10px var(--mono); }
 .listening-identity-save-row { margin-top: 13px; }
 .listening-identity-save-row .settings-note { max-width: 650px; line-height: 1.45; }
+.agent-listening { margin-top: 18px; padding: 12px 14px; border-radius: 12px; background: var(--well); font-size: 13px; }
+.agent-listening summary { cursor: pointer; font-weight: 500; }
+.agent-listening .settings-note { color: var(--muted); line-height: 1.5; overflow-wrap: anywhere; }
+.agent-listening p, .agent-actions, #agentReport { margin-top: 10px; }
+.agent-actions, .agent-listening label { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.agent-listening fieldset, #agentContext { display: grid; min-width: 0; gap: 8px; padding: 0; margin: 12px 0 0; border: none; }
+.agent-listening input, .agent-listening select { min-width: 0; max-width: 100%; }
+.agent-listening .quiet-select { flex: 1 1 200px; }
+#agentReport { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }
 .settings-modal .engine-models .cfg { flex: 1 1 220px; }
 .settings-modal .engine-models select { width: 100%; }
 .settings-modal .path-row { display: flex; gap: 7px; }
@@ -2178,6 +2190,16 @@ body:not(.native) .side-top .sources { gap: 5px; }
   padding: 10px 12px 9px;
   border-radius: 15px;
 }
+.listen-options {
+  display: flex; gap: 6px; flex-wrap: wrap; align-items: center;
+  color: var(--muted); font-size: 12px;
+}
+.listen-options .quiet-select { min-width: 0; flex: 1 1 120px; max-width: 100%; text-overflow: ellipsis; }
+.listen-options .foot-icon { margin-left: auto; }
+.listen-options .settings-note, #captureNotice { color: var(--muted); line-height: 1.45; }
+.listen-options label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+#focusQuestion { min-width: 0; width: 100%; font-size: 13px; }
+#modeMenu { max-height: min(52vh, 390px); overflow-y: auto; }
 
 /* The listening mark remains the affordance; a hairline circle gives it a
    stable boundary without turning it back into a filled button. */

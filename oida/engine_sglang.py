@@ -12,17 +12,26 @@ from oida.reasoning.providers.base import (
     JsonTransport,
     ProviderTransportError,
     UrllibJsonTransport,
+    endpoint_locality,
     join_url,
     validate_http_url,
 )
+
+
+def _local_endpoint(url: str) -> str:
+    # This adapter exposes the absolute input path, prompt and orientation.
+    # A remote worker needs a separate, consent-aware byte transport.
+    validate_http_url(url)
+    if endpoint_locality(url) != "local":
+        raise ValueError("Embedded SGLang requires a trusted loopback endpoint")
+    return url
 
 
 class SGLangMossEngine(MossEngine):
     profile = "cuda-server"
 
     def __init__(self, config: OidaConfig, *, transport: JsonTransport | None = None) -> None:
-        self.base_url = config.sglang_base_url.rstrip("/")
-        validate_http_url(self.base_url)
+        self.base_url = _local_endpoint(config.sglang_base_url.rstrip("/"))
         self.thinking_processor = getattr(config, "sglang_thinking_processor", None)
         self._transport = transport or UrllibJsonTransport()
         self._model_overrides: dict[str, str] = {}
@@ -40,7 +49,7 @@ class SGLangMossEngine(MossEngine):
         return {
             "profile": self.profile,
             "loaded_models": [],
-            "device": "remote-cuda",
+            "device": "loopback-cuda",
             "thinking_budget_supported": bool(self.thinking_processor),
             "assignments": {
                 kind: self.model_id_for_kind(kind)
@@ -57,6 +66,8 @@ class SGLangMossEngine(MossEngine):
     ) -> EngineResult:
         from oida.input_binding import reject_unobservable_binding
         reject_unobservable_binding()
+        # Validate and use the same snapshot even if the endpoint is reconfigured.
+        endpoint = _local_endpoint(self.base_url)
         path = Path(audio_path).expanduser().resolve()
         if not path.is_file():
             raise ValueError(f"audio path does not exist or is not a file: {audio_path}")
@@ -66,9 +77,7 @@ class SGLangMossEngine(MossEngine):
                 {
                     "role": "user",
                     "content": [
-                        # The OpenMOSS SGLang fork accepts a server-visible
-                        # filesystem path in audio_url. Resolve it so local and
-                        # shared-mount deployments receive an unambiguous path.
+                        # The local OpenMOSS SGLang fork reads a filesystem path.
                         {"type": "audio_url", "audio_url": {"url": str(path)}},
                         {"type": "text", "text": prompt},
                     ],
@@ -93,7 +102,7 @@ class SGLangMossEngine(MossEngine):
         try:
             response = self._transport.request(
                 "POST",
-                join_url(self.base_url, "/v1/chat/completions"),
+                join_url(endpoint, "/v1/chat/completions"),
                 payload=payload,
                 timeout=300,
             )
@@ -107,7 +116,7 @@ class SGLangMossEngine(MossEngine):
             if not isinstance(message, dict):
                 raise ProviderTransportError("SGLang returned an invalid completion message")
         except (ProviderTransportError, OSError, ValueError) as exc:
-            raise EngineUnavailable(f"SGLang server unavailable at {self.base_url}") from exc
+            raise EngineUnavailable(f"SGLang server unavailable at {endpoint}") from exc
 
         text = _message_text(message.get("content"))
         reasoning = message.get("reasoning_content")

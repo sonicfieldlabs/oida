@@ -12,7 +12,7 @@ import threading
 import time
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 try:
@@ -40,6 +40,7 @@ except ModuleNotFoundError as exc:  # pragma: no cover - exercised only without 
 else:
     FASTAPI_IMPORT_ERROR = None
 
+from oida.retention import may_retain
 from oida.config import REPO_ROOT, load_config, uploads_dir
 from oida.akouo_skills import route_preset
 from oida.background import BackgroundRuntime
@@ -48,11 +49,9 @@ from oida.contracts import (
     new_id,
 )
 from oida.covenant import CovenantStore
-from oida.dsp import audio_info
 from oida.engine import build_engine
 from oida.engine_base import EngineUnavailable
 from oida.generation import GenerationStore
-from oida.listening import listening_event_dict
 from oida.listening_identity import (
     ListeningIdentitySnapshot,
     ListeningIdentityStore,
@@ -67,8 +66,8 @@ from oida.raw_audio import (
     finalize_upload_audio_session,
 )
 from oida.reporting import (
-    report,
-    report_to_dict,
+    report as report,
+    report_to_dict as report_to_dict,
 )
 from oida.reasoning.contracts import ModelDescriptor, ModelRole
 from oida.reasoning.audio_router import RoutedAudioEngine
@@ -84,7 +83,6 @@ from oida.reasoning.settings import ReasoningSettingsStore
 from oida.relisten import TargetedRelistener
 from oida.sonicfield import SonicFieldBridge
 from oida.songid import identify_song
-from harness.akouo.command import build_harness_output
 
 
 from oida.routes import ServerContext
@@ -190,7 +188,6 @@ def create_app(
         Path(evidence_setting).expanduser().resolve() if evidence_setting else None
     )
     local_engine = build_engine(config)
-    live = LiveManager()
     covenant_store = CovenantStore(config.data_dir)
     memory = AkousmataStore(current_policy=covenant_store.engine)
     from oida.audio_decisions import AudioDecisionSettings
@@ -198,6 +195,9 @@ def create_app(
     audio_settings = AudioDecisionSettings(config.data_dir / "audio-decisions.json")
     listening_identity_store = ListeningIdentityStore(config.data_dir)
     background = BackgroundRuntime(current_policy=covenant_store.engine)
+    live = LiveManager(retain_manifest=lambda: may_retain(
+        "ephemeral", covenant_store.engine(), incognito=background.config.incognito
+    ))
     from oida.local_passages import LocalPassages, install_denial_handler, local_passage_router
     local_passages = LocalPassages.from_environment()
     conversations = ConversationStore(config.data_dir / "sessions" / "conversations",
@@ -225,11 +225,9 @@ def create_app(
     mcp_http_app: Any | None = None
     mcp_session_manager: Any | None = None
     try:
-        from oida.mcp_server import MCP as _gateway_mcp
-        from oida.mcp_server import streamable_http_app as _streamable_http_app
+        from oida.mcp_server import create_http_gateway
 
-        mcp_http_app = _streamable_http_app()
-        mcp_session_manager = _gateway_mcp.session_manager
+        mcp_http_app, mcp_session_manager = create_http_gateway()
     except ImportError as exc:
         LOGGER.warning("MCP gateway is unavailable: %s", exc)
     try:
@@ -240,7 +238,7 @@ def create_app(
     engine_monitor: dict[str, Any] = {
         "state": "stub"
         if config.profile == "stub"
-        else ("remote" if config.profile == "cuda-server" else "cold"),
+        else ("loopback" if config.profile == "cuda-server" else "cold"),
         "detail": "stub profile produces no model perception; DSP still listens"
         if config.profile == "stub"
         else None,
@@ -264,43 +262,22 @@ def create_app(
         *,
         source_type: str,
         passes: list[str] | tuple[str, ...],
-    ) -> tuple[Any | None, list[str], list[str]]:
+        consent_granted: bool = False,
+    ) -> tuple[Any | None, list[str], list[str], Callable[[], bool]]:
         """Apply the active Covenant's input/content gates to a new hearing."""
-
-        covenant_engine = covenant_store.engine()
-        selected = list(passes)
-        rules_applied: list[str] = []
-        if covenant_engine is None:
-            return None, selected, rules_applied
-        refusal = (
-            covenant_engine.refuse_source(source_type)
-            or covenant_engine.refuse_quiet_hours()
-            or covenant_engine.refuse_missing_consent()
+        from oida.routes.perception_policy import check_input, check_window, dispatch_guard, measured_seconds
+        checker = covenant_store.engine()
+        check_input(checker, source_type, consent_granted)
+        recheck = dispatch_guard(
+            covenant_store, checker, Path(path), source_type, consent_granted
         )
-        if refusal:
-            raise HTTPException(
-                status_code=423,
-                detail=f"withheld under covenant {covenant_engine.covenant.id}: {refusal}",
-            )
-        max_window = covenant_engine.max_window_seconds()
-        if max_window is not None:
-            info = audio_info(path)
-            actual_seconds = (
-                float(info.get("durationSeconds") or 0.0)
-                if isinstance(info, dict)
-                else 0.0
-            )
-            if actual_seconds <= 0 or actual_seconds > max_window + 1e-6:
-                raise HTTPException(
-                    status_code=423,
-                    detail=(
-                        f"withheld under covenant {covenant_engine.covenant.id}: "
-                        f"audio must be bounded to {max_window:g} seconds or less"
-                    ),
-                )
-        selected, pass_rules = covenant_engine.filter_passes(selected)
-        rules_applied.extend(pass_rules)
-        return covenant_engine, selected, rules_applied
+        if checker is None:
+            return None, list(passes), [], recheck
+        if checker.max_window_seconds() is not None:
+            check_window(checker, measured_seconds(path))
+            recheck()
+        selected, rules = checker.filter_passes(list(passes))
+        return checker, selected, rules, recheck
 
     def resolve_moss_model(model_id: str) -> str | None:
         normalized = str(model_id or "").strip()
@@ -592,6 +569,10 @@ def create_app(
             if mcp_session_manager is not None:
                 await stack.enter_async_context(mcp_session_manager.run())
             broadcaster.bind_loop(asyncio.get_running_loop())
+            if os.environ.get("OIDA_DAW_ENABLE") == "1":
+                from oida.daw_socket import serve
+
+                stack.enter_context(serve(_app.state.daw_owner))
             if navigator_watcher is not None and navigator_load_settings is not None:
                 try:
                     navigator_settings = navigator_load_settings().get("watcher") or {}
@@ -870,6 +851,10 @@ def create_app(
     @app.middleware("http")
     async def _strict_json_numbers(request: Request, call_next: Any) -> Any:
         content_type = str(request.headers.get("content-type") or "").lower()
+        if request.url.path.rstrip("/") == "/agent-listening/listen":
+            size = request.headers.get("content-length") or ""
+            if not size.isascii() or not size.isdigit() or len(size) > 8 or int(size) > 16_032_768:
+                return JSONResponse(status_code=413, content={"detail": "Expected a bounded listening packet"})
         if "json" in content_type:
             body = await request.body()
             # Python's JSON decoder accepts NaN/Infinity by default, while the
@@ -938,106 +923,6 @@ def create_app(
 
     app.include_router(local_passage_router(local_passages, require_local_admin))
 
-    def analyze_capture(
-        capture: dict[str, object],
-        preset_id: str,
-        privacy_mode: str = "ephemeral",
-        enabled_skill_ids: list[str] | None = None,
-        disabled_skill_ids: list[str] | None = None,
-        song_id: bool = False,
-    ) -> dict[str, object]:
-        preset = route_preset(preset_id)
-        path = str(capture["path"])
-        covenant_engine, passes, covenant_rules_applied = prepare_covenant_perception(
-            path,
-            source_type="buffer",
-            passes=preset.moss_passes,
-        )
-        covenant_withheld: list[dict[str, object]] = []
-        broadcaster.publish(
-            "listen_started",
-            {"path": path, "route_preset": preset.id, "source": "live-capture"},
-        )
-        with engine.request_policy(
-            privacy_mode=privacy_mode,
-            covenant_engine=covenant_engine,
-        ) as audio_policy:
-            perception = report(
-                engine,
-                path,
-                "oida-live-capture",
-                passes=passes,
-                chunk_seconds=config.moss_chunk_seconds,
-                overlap_seconds=_chunk_overlap(config),
-            )
-        perception_dict = report_to_dict(perception)
-        if covenant_engine is not None:
-            perception_dict, perception_withheld = covenant_engine.redact_perception(
-                perception_dict
-            )
-            covenant_withheld.extend(perception_withheld)
-        command_output = build_harness_output(
-            perception_dict, command=preset.akouo_command
-        )
-        if covenant_engine is not None:
-            command_output, claim_withheld = covenant_engine.redact_command_output(
-                command_output
-            )
-            covenant_withheld.extend(claim_withheld)
-        event = listening_event_dict(
-            perception_dict,
-            command_output=command_output,
-            segment=capture["segment"],
-            route_preset_id=preset.id,
-            enabled_skill_ids=enabled_skill_ids,
-            disabled_skill_ids=disabled_skill_ids,
-            privacy_mode=_privacy_mode(privacy_mode),
-            raw_audio_policy="temp",
-            listening_identity=audio_policy.listening_identity_block(passes),
-            # Compared against event labels so an orientation cannot become
-            # the account's title. Never stored: the block above is a digest.
-            identity_text=audio_policy.listening_identity.text,
-        )
-        song_identity_withheld = None
-        if (
-            song_id
-            and preset.id == "music"
-            and covenant_engine is not None
-            and covenant_engine.forbids_song_identity()
-        ):
-            song_identity_withheld = (
-                f"Song identity withheld under covenant {covenant_engine.covenant.id}."
-            )
-            covenant_withheld.append(
-                {"rule": "do_not_reveal", "subject": "song-identity", "count": 1}
-            )
-        enrich_music_id(
-            event,
-            Path(path),
-            preset_id=preset.id,
-            requested=song_id,
-            withheld_reason=song_identity_withheld,
-        )
-        if covenant_engine is not None:
-            event["covenant"] = covenant_engine.event_block(
-                rules_applied=covenant_rules_applied,
-                withheld=covenant_withheld,
-            )
-        event = memory.enrich_event(event)
-        # Session ownership is daemon state and must be attached before the
-        # completion event reaches any UI. That keeps dashboard, floating
-        # listener, and history subscribers on the same result object.
-        background.finish_action(event)
-        broadcaster.publish(
-            "listen_completed", {"listening_event": event, "route_preset": preset.id}
-        )
-        return {
-            **capture,
-            "listening_event": event,
-            "perception_report": perception_dict,
-            "command_output": command_output,
-        }
-
     def remember_event(
         event: dict[str, Any],
         *,
@@ -1054,6 +939,9 @@ def create_app(
         Akousmata store. The UI calls both simply "Memory"; callers still get
         the legacy trace id while newer surfaces can navigate the shared record.
         """
+        if not may_retain(event.get("privacy_mode"), covenant_store.engine(),
+                          incognito=background.config.incognito):
+            raise HTTPException(423, "Memory withheld by current policy")
         if event.get("specialist_evidence"):
             from oida.specialists.observations import disclose
             checker = covenant_store.engine()
@@ -1298,7 +1186,7 @@ def create_app(
             "human_error": human_error,
         }
 
-    def find_listening_event(event_id: str) -> dict[str, Any] | None:
+    def find_listening_event(event_id: str, *, include_conversations: bool = True) -> dict[str, Any] | None:
         normalized = str(event_id or "").strip()
         if not normalized:
             return None
@@ -1319,6 +1207,8 @@ def create_app(
                 and str(candidate.get("id") or "") == normalized
             ):
                 return dict(candidate)
+        if not include_conversations:
+            return None  # A host conversation may contain client-supplied evidence.
         summaries = conversations.list(event_id=normalized, limit=1)
         if summaries:
             try:
@@ -1605,7 +1495,6 @@ def create_app(
         moss_model_descriptors=moss_model_descriptors,
         enrich_music_id=enrich_music_id,
         human_account_profile=human_account_profile,
-        analyze_capture=analyze_capture,
         remember_event=remember_event,
         find_listening_event=find_listening_event,
         apply_current_conversation_covenant=apply_current_conversation_covenant,
@@ -1628,11 +1517,20 @@ def create_app(
 
     listening_router, listening_exports = build_listening_router(ctx)
     ctx.audio_health = listening_exports["audio_health"]
+    ctx.execute_listen_event = listening_exports["execute_listen_event"]
     gateway_listen_endpoint = listening_exports["gateway_listen_endpoint"]
     ctx.gateway_listen_endpoint = gateway_listen_endpoint
     app.state.listen_derivative = gateway_listen_endpoint
     validate_listening_selection = listening_exports["validate_listening_selection"]
     app.include_router(listening_router)
+    from oida.daw import DawOwner
+    from oida.routes.agent_listening import build_router as agent_listening_router
+
+    app.include_router(agent_listening_router(ctx))
+
+    ctx.validate_listening_selection = validate_listening_selection
+    ctx.warm_selection = admin_exports["warm_selection"]
+    app.state.daw_owner = DawOwner(ctx)
 
     app.include_router(build_native_akouo_live_router(ctx))
 
@@ -1646,35 +1544,47 @@ def create_app(
 
     from oida.source_api import source_router
 
-    def source_preflight(source_type, seconds, preset_id, remember):
+    def source_preflight(source_type, seconds, preset_id, remember, consent_granted=False):
         if preset_id is not None:
             route_preset("basic" if preset_id in {"auto", "auto-speech"} else preset_id)
+        if remember and background.config.incognito:
+            raise HTTPException(423, "Private listening cannot retain source records")
         checker = covenant_store.engine()
         if checker is None:
             return
-        refusal = checker.refuse_source(source_type) or checker.refuse_quiet_hours()
+        refusal = (
+            checker.refuse_source(source_type)
+            or checker.refuse_quiet_hours()
+            or checker.refuse_missing_consent(consent_granted=consent_granted is True)
+        )
         if refusal:
-            raise HTTPException(423, "source acquisition withheld by active covenant")
+            raise HTTPException(423, f"source acquisition withheld by active covenant: {refusal}")
         limit = checker.max_window_seconds()
-        if seconds is not None and limit is not None and seconds > limit:
+        if seconds is not None and limit is not None and not 0 < seconds <= limit:
             raise HTTPException(423, "source acquisition exceeds covenant window")
         if remember and checker.forbids_retention("memory"):
             raise HTTPException(423, "source remembering withheld by active covenant")
+        return checker
 
-    def unscreened_audio_preflight(source_type, seconds, preset_id, remember):
-        source_preflight(source_type, seconds, preset_id, remember)
-        checker = covenant_store.engine()
+    def unscreened_audio_preflight(source_type, seconds, preset_id, remember, consent_granted=False):
+        checker = source_preflight(source_type, seconds, preset_id, remember, consent_granted)
         if checker and checker.speech_privacy_rule():
             raise HTTPException(423, "Use the screened local listening gateway")
+        return checker
 
     from oida.routes.analysis import build_router as analysis_router
     app.include_router(analysis_router(specialists, operations, covenant_store, unscreened_audio_preflight, broadcaster, state=app.state))
 
     from oida.transposition import transposition_router
 
-    def transposition_preflight(source_type, seconds, preset_id, remember):
-        unscreened_audio_preflight(source_type, seconds, preset_id, remember)
-        checker = covenant_store.engine()
+    def native_preflight(source_type, seconds, preset_id, remember, consent_granted=False):
+        checker = unscreened_audio_preflight(source_type, seconds, preset_id, remember, consent_granted)
+        if checker and checker.forbids_spectral_detail():
+            raise HTTPException(423, "Spectral detail withheld by active covenant")
+        return checker
+
+    def transposition_preflight(source_type, seconds, preset_id, remember, consent_granted=False):
+        checker = native_preflight(source_type, seconds, preset_id, remember, consent_granted)
         if checker is not None and checker.forbids_retention("raw-audio"):
             raise HTTPException(
                 423, "audio derivative retention withheld by active covenant"
@@ -1691,7 +1601,7 @@ def create_app(
     native_routes, native_listen = native_router(
         operations,
         owner_journal,
-        unscreened_audio_preflight,
+        native_preflight,
         transposition_preflight,
         lambda: background.config.incognito,
         lambda: apply_current_conversation_covenant({}).get("covenant", {}),
@@ -1750,14 +1660,14 @@ def create_app(
         sector_router(
             operations,
             owner_journal,
-            source_preflight,
+            native_preflight,
             os.environ.get("OIDA_MASA_VALIDATOR_MODULE"),
         )
     )
 
     from oida.device_inputs import input_router
 
-    app.include_router(input_router(live, source_shutdown_callbacks))
+    app.include_router(input_router(live, source_shutdown_callbacks, covenant_store=covenant_store))
     app.include_router(
         source_router(
             config.data_dir,
@@ -1769,7 +1679,7 @@ def create_app(
             journal=owner_journal,
             operations=operations,
             validate_listening=validate_listening_selection,
-            retention_forbidden=lambda: bool(
+            retention_forbidden=lambda: background.config.incognito or bool(
                 (checker := covenant_store.engine())
                 and (
                     checker.forbids_retention("raw-audio")

@@ -90,7 +90,16 @@ jobs:
       - name: Check dashboard JavaScript
         run: |
           node --check oida/static/app.js
+          node --check oida/static/owner.js
+          node --check oida/static/agent-listening.js
           node --check oida/static/remote.js
+          node --test tests/*.test.mjs
+
+      - name: Build and validate the headless VST3 inserts
+        run: |
+          cmake -S plugins/vst3 -B "$RUNNER_TEMP/oida-vst" -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/oida-vst" --parallel 2
+          ctest --test-dir "$RUNNER_TEMP/oida-vst" --output-on-failure
 
       - name: Build Python distributions and canonical dependency wheels
         run: |
@@ -183,6 +192,14 @@ jobs:
         run: |
           swift build
           swift build -Xswiftc -strict-concurrency=complete
+          swift test
+
+      - name: Validate native VST3 editors and capture
+        working-directory: oida/plugins/vst3
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 3
+          ctest --test-dir build --output-on-failure
 
       - name: Package unsigned app
         working-directory: oida

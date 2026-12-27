@@ -15,6 +15,7 @@ from __future__ import annotations
 from typing import Any
 
 from harness.akouo.command import build_harness_output
+from oida.retention import may_retain
 from oida.accountable import listening_context_for_report, refusal_outcome
 from oida.akouo_skills import akouo_manifest, route_preset
 from oida.contracts import (
@@ -394,7 +395,7 @@ def harness_host_perception(
                 source_type=source_type,
                 refusal=str(refusal),
                 covenant_engine=covenant_engine,
-                remember=remember,
+                remember=remember and may_retain(privacy_mode, covenant_engine),
                 session_id=str(host.get("session_id") or "") or None,
             )
         if covenant_engine.forbids_retention("raw-audio"):

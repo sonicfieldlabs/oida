@@ -321,6 +321,19 @@ class MpsMossEngine(MossEngine):
         with self._locked_until_deadline(), self._resident(model_id), self._cache_lock:
             self._load_pair(model_id)
 
+    def is_resident(self, model_id: str) -> bool:
+        with self._cache_lock:
+            return model_id in self._models and model_id in self._processors
+
+    def peek_resident(self, model_id: str) -> bool | None:
+        """Keep DAW discovery responsive during a load or inference."""
+        if not self._cache_lock.acquire(blocking=False):
+            return None
+        try:
+            return self.is_resident(model_id)
+        finally:
+            self._cache_lock.release()
+
     def runtime_status(self) -> dict[str, object]:
         device = None
         try:

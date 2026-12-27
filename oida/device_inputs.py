@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .source_capture import CaptureSource, capture_input_command
 
 LEASE_SECONDS = 45
+RING_SECONDS = 20
 
 
 def parse_devices(text: str) -> list[dict]:
@@ -67,7 +68,7 @@ class MacInputs:
         self.lock = threading.RLock()
         self.current = None
 
-    def start(self, device_id: str, device_label: str, source_type='live_input'):
+    def start(self, device_id: str, device_label: str, source_type='live_input', recheck=None):
         if source_type == 'system_output':
             configured = os.environ.get('OIDA_SYSTEM_OUTPUT_DEVICE')
             if configured != device_id or not is_system_device(device_label):
@@ -118,6 +119,8 @@ class MacInputs:
                 str(Path(folder.name) / "%08d.wav"),
             ]
             try:
+                if recheck:
+                    recheck()
                 process = subprocess.Popen(
                     [sys.executable, "-m", "oida.capture_worker"],
                     stdin=subprocess.PIPE,
@@ -127,7 +130,7 @@ class MacInputs:
                 process.stdin.write((json.dumps(command) + "\n").encode())
                 process.stdin.flush()
                 session = self.live.start(
-                    ring_seconds=20,
+                    ring_seconds=RING_SECONDS,
                     source_type=source_type,
                     source_label=device["label"],
                     device_id=device_id,
@@ -142,6 +145,7 @@ class MacInputs:
                 id=uuid4().hex,
                 session_id=session["session_id"],
                 source_type=source_type,
+                recheck=recheck,
                 device=device,
                 folder=folder,
                 process=process,
@@ -162,6 +166,7 @@ class MacInputs:
                 with self.lock:
                     if self.current is not state:
                         return
+                    self._check_permission(state)
                     if time.monotonic() > state["expires"]:
                         self._close(state)
                         return
@@ -181,6 +186,7 @@ class MacInputs:
                         info = sf.info(path)
                         if not info.frames:
                             continue
+                        self._check_permission(state, info.duration)
                         status = self.live.ingest_saved_upload(
                             state["session_id"], {"path": str(path)}
                         )
@@ -204,6 +210,9 @@ class MacInputs:
                             "No audio arrived from this Mac input. Check the device and macOS microphone permission."
                         )
                         return
+        except HTTPException:
+            # Revocation already stopped this reader and cleared its ring.
+            return
         except Exception:
             with self.lock:
                 state["error"] = (
@@ -228,9 +237,18 @@ class MacInputs:
             raise ValueError("Input session has closed or expired")
         return self.current
 
+    def _check_permission(self, state, seconds=RING_SECONDS):
+        if state.get("recheck"):
+            try:
+                state["recheck"](seconds)
+            except HTTPException:
+                self._close(state, persist=False)
+                raise
+
     def status(self, identity):
         with self.lock:
             state = self._state(identity)
+            self._check_permission(state)
             state["expires"] = time.monotonic() + LEASE_SECONDS
             ring = self.live.status(state["session_id"])
             return {
@@ -249,6 +267,7 @@ class MacInputs:
     def chunk(self, identity, sequence):
         with self.lock:
             state = self._state(identity)
+            self._check_permission(state)
             if state['source_type'] == 'system_output':
                 raise ValueError('System-output monitoring is disabled to prevent feedback')
             if not any(c["sequence"] == sequence for c in state["chunks"]):
@@ -267,10 +286,10 @@ class MacInputs:
                 process.kill()
                 process.wait(timeout=2)
 
-    def _close(self, state):
+    def _close(self, state, *, persist=True):
         self._terminate(state)
         try:
-            self.live.stop(state["session_id"])
+            self.live.stop(state["session_id"], persist=persist)
         finally:
             state["folder"].cleanup()
             self.current = None
@@ -286,8 +305,12 @@ class MacInputs:
                 self._close(self.current)
 
 
-class OpenInput(BaseModel):
+class InputGrant(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    consent_granted: bool = Field(default=False, strict=True)
+
+
+class OpenInput(InputGrant):
     device_id: str = Field(pattern=r"^\d{1,3}$")
     device_label: str = Field(min_length=1, max_length=256)
 
@@ -310,10 +333,23 @@ def system_output_backend():
                 'status':'unavailable', 'reason':'Configured loopback device was not found in the actual backend inventory'}
 
 
-def input_router(live, shutdown_callbacks):
+def input_router(live, shutdown_callbacks, *, covenant_store):
+    from oida.routes.perception_policy import check_input, check_window, require_current
+
     manager = MacInputs(live)
     shutdown_callbacks.append(manager.close)
     router = APIRouter(prefix="/inputs")
+
+    def input_guard(source_type, consent):
+        checker = covenant_store.engine()
+        check_input(checker, source_type, consent, raw_storage=True)
+
+        def recheck(seconds=RING_SECONDS):
+            require_current(covenant_store, checker, source_type, consent)
+            check_window(checker, seconds)
+
+        recheck()
+        return recheck
 
     def call(function, *args):
         try:
@@ -334,16 +370,18 @@ def input_router(live, shutdown_callbacks):
         return system_output_backend()
 
     @router.post('/system-output/start')
-    def start_system_output():
+    def start_system_output(body: InputGrant | None = None):
+        guard = input_guard("system_output", bool(body and body.consent_granted))
         status = system_output_backend()
         if status['status'] != 'available':
             raise HTTPException(503, status['reason'])
         device = status['device']
-        return call(manager.start, device['id'], device['label'], 'system_output')
+        return call(manager.start, device['id'], device['label'], 'system_output', guard)
 
     @router.post("/start")
     def start(body: OpenInput):
-        return call(manager.start, body.device_id, body.device_label)
+        guard = input_guard("live_input", body.consent_granted)
+        return call(manager.start, body.device_id, body.device_label, "live_input", guard)
 
     @router.post("/{identity}/status")
     def status(identity: str):

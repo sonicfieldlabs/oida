@@ -23,7 +23,7 @@ struct OidaMacOSApp: App {
             CommandMenu("oída") {
                 Button(store.isListening ? "Listening…" : (store.isProcessing ? "Operating listening…" : "Listen Now")) {
                     store.showFloatingListener()
-                    Task { await store.listenNow() }
+                    store.listenNow()
                 }
                 .disabled(store.isListenBusy)
 
@@ -35,6 +35,8 @@ struct OidaMacOSApp: App {
                     Task { await store.togglePause() }
                 }
                 .keyboardShortcut("p", modifiers: [.command, .option])
+
+                DAWListenerToggle().environmentObject(store)
 
                 Button("Open Dashboard in Browser") {
                     store.openDashboard()

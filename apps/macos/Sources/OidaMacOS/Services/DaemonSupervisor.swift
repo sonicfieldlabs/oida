@@ -42,7 +42,7 @@ final class DaemonSupervisor {
         }
     }
 
-    func start(profile: String = "mac-mps", host: String = "127.0.0.1", port: Int = 8765) throws {
+    func start(profile: String = "mac-mps", host: String = "127.0.0.1", port: Int = 8765, enableDAW: Bool = false) throws {
         guard process?.isRunning != true else {
             throw DaemonSupervisorError.alreadyRunning
         }
@@ -62,6 +62,7 @@ final class DaemonSupervisor {
         environment["OIDA_ENGINE_PROFILE"] = profile
         environment["OIDA_HOST"] = host
         environment["OIDA_PORT"] = "\(port)"
+        if enableDAW { environment["OIDA_DAW_ENABLE"] = "1" }
         proc.environment = environment
 
         outputPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in

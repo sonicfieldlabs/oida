@@ -18,6 +18,7 @@ except ModuleNotFoundError:  # pragma: no cover - exercised only without deps
     def model_validator(**_):  # type: ignore[no-redef]
         return lambda function: function
 
+from harness.akouo.routing import EVIDENCE_LEVELS, normalize_evidence_level
 from oida.specialist_contract import MAX_SPECIALISTS, ListeningTask
 from oida.listening_identity import MAX_LISTENING_IDENTITY_CHARS
 from oida.reasoning.audio_selection import AudioModel
@@ -38,6 +39,7 @@ class VisualReference(OidaRequest):
 
 class PathRequest(OidaRequest):
     path: str
+    consent_granted: bool = False
     specialist: Literal["bioacoustics","audio_flamingo","music_flamingo","omni_3b","omni_7b"] | None = None
     deployment: str | None = None
     hop_seconds: float = Field(default=5, ge=1, le=5)
@@ -52,14 +54,13 @@ def specialist_listen(ctx, req, task, question=None):
         focus_question=question, specialist_tasks=[task],
         specialist_deployments={task:req.deployment} if req.deployment else {},
         hop_seconds=req.hop_seconds, vectors=req.vectors, spatial=req.spatial,
-        visual=req.visual,
+        visual=req.visual, consent_granted=req.consent_granted,
     ))
 
 
 class TranscribeRequest(PathRequest):
     timestamps: str = "sentence"
     speech_quality_threshold: float | None = Field(default=None, ge=0, le=5)
-    consent_granted: bool = False
 
 
 class CaptionRequest(PathRequest):
@@ -109,6 +110,7 @@ class GenerationPromptRequest(OidaRequest):
 
 
 class GenerationRelistenRequest(OidaRequest):
+    consent_granted: bool = False
     generation_id: str
     path: str
     route_preset: str = "basic"
@@ -130,6 +132,7 @@ class ReportRequest(PathRequest):
 class ListenEventRequest(PathRequest):
     # Set only by the local pre-storage gate. Never accepted from a client.
     _speech_screening: str | None = PrivateAttr(default=None)
+    _daw_authorized: bool = PrivateAttr(default=False)
     aperture: Aperture | None = None
     specialist_tasks: list[
         ListeningTask
@@ -177,7 +180,6 @@ class ListenEventRequest(PathRequest):
     # spec v1.3 sovereignty: pin a named covenant for this listen; None uses
     # the active covenant; the layer is empty by default.
     covenant: str | None = None
-    consent_granted: bool = False
     # Opt-in only. The UI exposes this beside Music mode; other routes ignore
     # it so recognition cannot be enabled accidentally by a stale client.
     song_id: bool = False
@@ -258,12 +260,22 @@ class GatewayHarnessRequest(OidaRequest):
 
 
 class GatewayRouteRequest(OidaRequest):
-    object_listened_to: str = "audio input"
+    object_listened_to: str = Field(default="audio input", min_length=1)
     command: str = "/route"
-    evidence_level: str = "audio_available"
+    evidence_level: str = Field(
+        default="none",
+        description="AKOÚŌ evidence level. Legacy audio_available maps to none.",
+        json_schema_extra={"enum": [*EVIDENCE_LEVELS, "audio_available"]},
+    )
+
+    @model_validator(mode="after")
+    def canonical_evidence(self):
+        self.evidence_level = normalize_evidence_level(self.evidence_level)
+        return self
 
 
 class ListenEventRerunRequest(OidaRequest):
+    consent_granted: bool = False
     event: dict[str, object] | None = None
     path: str | None = None
     route_preset: str = "basic"
@@ -294,6 +306,7 @@ class AkouoHarnessRequest(PathRequest):
 
 
 class LiveStartRequest(OidaRequest):
+    consent_granted: bool = False
     ring_seconds: float = Field(default=60.0, ge=1, le=3600)
     vad_threshold_dbfs: float = Field(default=-45.0, ge=-160, le=0)
     source_type: str = "live_input"
@@ -305,7 +318,15 @@ class LiveSessionRequest(OidaRequest):
     session_id: str
 
 
-class LiveCaptureRequest(OidaRequest):
+class CaptureControls(OidaRequest):
+    consent_granted: bool = False
+    audio_model: AudioModel | None = None
+    model_id: str | None = Field(default=None, min_length=1, max_length=256)
+    listening_mode: str | None = Field(default=None, min_length=1, max_length=100)
+    focus_question: str | None = Field(default=None, max_length=4096)
+
+
+class LiveCaptureRequest(CaptureControls):
     session_id: str
     seconds: float = Field(default=10.0, gt=0, le=3600)
     end_seconds: float | None = Field(default=None, gt=0, le=86400000)
@@ -326,9 +347,16 @@ class CovenantActivateRequest(OidaRequest):
     name: str | None = None
 
 
+class WarmSelectionRequest(OidaRequest):
+    operation_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,80}$")
+    audio_model: AudioModel
+    deadline_at: float | None = Field(default=None, gt=0)
+
+
 class ListeningIdentitySaveRequest(OidaRequest):
     text: str = Field(default="", max_length=MAX_LISTENING_IDENTITY_CHARS)
     expected_sha256: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$")
+    expected_document_sha256: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$")
 
 
 class MemoryRememberRequest(OidaRequest):
@@ -379,7 +407,7 @@ class BackgroundHistoryArchiveRequest(OidaRequest):
     label: str | None = None
 
 
-class BackgroundCaptureRequest(OidaRequest):
+class BackgroundCaptureRequest(CaptureControls):
     session_id: str | None = None
     seconds: float | None = Field(default=None, gt=0, le=3600)
     route_preset: str | None = None
@@ -389,7 +417,9 @@ class BackgroundCaptureRequest(OidaRequest):
     song_id: bool = False
 
 
-class NativeSystemAudioAnalyzeRequest(PathRequest):
+class NativeSystemAudioAnalyzeRequest(CaptureControls):
+    path: str
+    operation_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]{1,80}$")
     route_preset: str = "basic"
     enabled_skill_ids: list[str] | None = None
     disabled_skill_ids: list[str] | None = None
@@ -424,7 +454,7 @@ class SonicFieldExploreRequest(OidaRequest):
     limit_per_surface: int = 5
 
 
-class CaptureRequestBody(OidaRequest):
+class CaptureRequestBody(CaptureControls):
     seconds: float | None = Field(default=None, gt=0, le=3600)
     route_preset: str | None = None
     direction: str | None = None

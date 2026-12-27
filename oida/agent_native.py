@@ -29,6 +29,7 @@ class NativeRequest(BaseModel):
     path: str = Field(min_length=1, max_length=4096)
     source_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     permission_ref: str = Field(min_length=1, max_length=512)
+    consent_granted: bool = False
     mode: Literal["centaur", "human_reference", "beyond"] = "centaur"
     bands_hz: list[list[float]] | None = None
     memory: Literal["none", "record", "record_audio"] = "none"
@@ -48,7 +49,7 @@ class NativeRequest(BaseModel):
         return self
 
 
-def native_measure(req):
+def native_measure(req, *, before_read=None):
     path = Path(req.path).expanduser()
     if not path.is_file():
         raise ValueError("Native source must be a regular audio file")
@@ -65,6 +66,8 @@ def native_measure(req):
             or n * channels > 24_000_000
         ):
             raise ValueError("Decoded source exceeds spectral budget")
+        if before_read:
+            before_read(n / rate)
         samples = source.read(dtype="float32", always_2d=True)
     aperture = file_aperture(
         path, mode=req.mode, bands_hz=req.bands_hz, source_bytes=raw
@@ -516,31 +519,44 @@ def native_router(
 
     @router.post("/sources/agent-native/preview")
     def preview(req: PreviewRequest):
-        return preview_aperture(req)
+        if req.path is None:
+            return preview_aperture(req)
+        preflight("file", None, None, False, req.consent_granted)
+        result = preview_aperture(req)
+        duration = result.get("time_scales", {}).get("admitted_window_s")
+        preflight("file", duration, None, False, req.consent_granted)
+        return result
 
     @router.post("/sources/agent-native")
     def listen(req: NativeRequest):
+        admitted_policy = policy_snapshot()
+
+        def authorize(duration=None):
+            if incognito() and req.memory != "none":
+                raise HTTPException(423, "Incognito refuses persistent native evidence")
+            preflight("file", duration, None, req.memory != "none", req.consent_granted)
+            if policy_snapshot() != admitted_policy:
+                raise HTTPException(423, "Policy changed during native measurement")
+            if req.memory == "record_audio":
+                retention_preflight("file", duration, None, True, req.consent_granted)
+                if (
+                    not req.derivatives_permitted
+                    or req.expires_at is None
+                    or req.expires_at <= time.time()
+                ):
+                    raise HTTPException(
+                        400, "Explicit derivative permission and audio retention deadline required"
+                    )
+
         def execute():
             if not admission.acquire(blocking=False):
                 raise HTTPException(409, "Native DSP resource slot is busy")
             try:
-                if incognito() and req.memory != "none":
-                    raise HTTPException(
-                        423, "Incognito refuses persistent native evidence"
-                    )
-                duration = sf.info(req.path).duration
-                preflight("file", duration, None, req.memory != "none")
-                if req.memory == "record_audio":
-                    retention_preflight("file", duration, None, True)
-                    if (
-                        not req.derivatives_permitted
-                        or req.expires_at is None
-                        or req.expires_at <= time.time()
-                    ):
-                        raise ValueError(
-                            "Explicit derivative permission and audio retention deadline required"
-                        )
-                result = native_measure(req)
+                authorize(sf.info(req.path).duration)
+                # Check the measured duration again on the hash-bound bytes
+                # used by the worker, before decoding samples or invoking DSP.
+                result = native_measure(req, before_read=authorize)
+                authorize(result["aperture"]["samples"] / result["aperture"]["sample_rate"])
                 if result["outcome"] != "measured":
                     return result
                 result["record"]["extensions"]["oida.native-policy"] = dict(
@@ -548,16 +564,8 @@ def native_router(
                     memory=req.memory,
                     derivatives_permitted=req.derivatives_permitted,
                     expires_at=req.expires_at if req.memory == "record_audio" else None,
-                    covenant=policy_snapshot(),
+                    covenant=admitted_policy,
                 )
-                preflight(
-                    "file",
-                    result["aperture"]["samples"] / result["aperture"]["sample_rate"],
-                    None,
-                    req.memory != "none",
-                )
-                if req.memory == "record_audio":
-                    retention_preflight("file", None, None, True)
                 checkpoint(seal=True)
                 if req.memory != "none":
                     from akousma import AkousmataStore
@@ -605,6 +613,6 @@ def native_router(
             finally:
                 admission.release()
 
-        return operations.run(req.operation_id, execute)
+        return operations.run(req.operation_id, execute, recheck=authorize)
 
     return router, listen

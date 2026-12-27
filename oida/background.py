@@ -131,7 +131,7 @@ class BackgroundRuntime:
             session["events"] = [self._disclose(x) for x in session.get("events", [])]
         live_request = self._live_capture_request()
         state["capture_request"] = (
-            {key: value for key, value in live_request.items() if key != "requested_monotonic"} if live_request else None
+            {key: value for key, value in live_request.items() if key not in {"requested_monotonic", "_controls"}} if live_request else None
         )
         return {
             "version": "0.1",
@@ -255,8 +255,11 @@ class BackgroundRuntime:
         source: str | None = None,
         enabled_skill_ids: list[str] | None = None,
         song_id: bool = False,
+        controls: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         request = {
+            # Focus text and grants are delivered only to the claiming listener.
+            "_controls": dict(controls or {}),
             "id": f"capreq-{uuid4().hex[:10]}",
             "seconds": float(seconds) if isinstance(seconds, (int, float)) and seconds and seconds > 0 else self.config.default_capture_seconds,
             "route_preset": route_preset or self.config.default_route_preset,
@@ -270,7 +273,7 @@ class BackgroundRuntime:
         }
         self.state.capture_request = request
         self.state.updated_at = now_iso()
-        return {key: value for key, value in request.items() if key != "requested_monotonic"}
+        return {key: value for key, value in request.items() if key not in {"requested_monotonic", "_controls"}}
 
     @_synchronized
     def claim_capture_request(self, request_id: str | None = None) -> dict[str, Any] | None:
@@ -281,7 +284,8 @@ class BackgroundRuntime:
             return None
         self.state.capture_request = None
         self.state.updated_at = now_iso()
-        claimed = {key: value for key, value in request.items() if key != "requested_monotonic"}
+        claimed = {key: value for key, value in request.items() if key not in {"requested_monotonic", "_controls"}}
+        claimed.update(request.get("_controls", {}))
         claimed["status"] = "claimed"
         return claimed
 
@@ -294,7 +298,7 @@ class BackgroundRuntime:
             return None
         self.state.capture_request = None
         self.state.updated_at = now_iso()
-        cancelled = {key: value for key, value in request.items() if key != "requested_monotonic"}
+        cancelled = {key: value for key, value in request.items() if key not in {"requested_monotonic", "_controls"}}
         cancelled["status"] = "cancelled"
         return cancelled
 
@@ -321,7 +325,7 @@ class BackgroundRuntime:
 
     @_synchronized
     def finish_action(self, event: dict[str, Any] | None = None) -> None:
-        if event is not None:
+        if event is not None and self._history_can_include_event(event):
             session = self._ensure_active_session()
             session["updated_at"] = str(event.get("created_at") or now_iso())
             event["session"] = dict(session)
@@ -1080,9 +1084,7 @@ class BackgroundRuntime:
         write_json_atomic(self.history_path, payload)
 
     def _history_can_include_event(self, event: dict[str, Any]) -> bool:
-        if self.config.recent_history.get("include_incognito") is True:
-            return True
-        return event.get("privacy_mode") != "incognito"
+        return event.get("privacy_mode") != "incognito" and not self.config.incognito
 
     def _recent_history_enabled(self) -> bool:
         return self.config.recent_history.get("enabled") is not False

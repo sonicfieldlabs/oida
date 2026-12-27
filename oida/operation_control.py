@@ -167,7 +167,13 @@ class Operations:
             event = result.get('listening_event') or {}
             if event.get('id'):
                 links['event_id'] = event['id']
-            self.save(identifier, 'refused' if result.get('outcome') in ('refused', 'withheld') else 'complete', **links)
+            outcome = result.get("outcome")
+            if outcome == "cancelled":
+                self.save(identifier, "cancelled", worker_settled=True, execution_state="settled", **links)
+            elif outcome in ("failed", "timeout"):
+                self.save(identifier, "failed", **links)
+            else:
+                self.save(identifier, "refused" if outcome in ("refused", "withheld") else "complete", **links)
             return result
         except DeadlineReached:
             self.save(identifier, 'cancelled', reason='deadline', settlement_reason='deadline', cancellation_requested=False, publication_prevented=True, worker_settled=True, execution_state='settled')

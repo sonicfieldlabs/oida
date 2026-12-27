@@ -14,8 +14,7 @@ struct SettingsView: View {
             }
 
             Section("Daemon") {
-                TextField("Base URL", text: $store.daemonBaseURL)
-                    .textFieldStyle(.roundedBorder)
+                LabeledContent("Base URL", value: store.daemonBaseURL)
 
                 HStack {
                     Text(store.daemonOnline ? "Online" : "Offline")
@@ -35,7 +34,7 @@ struct SettingsView: View {
                     Text("Future — record after the trigger").tag("future")
                 }
                 .pickerStyle(.radioGroup)
-                Text("Past slices the ring buffer that is already listening (up to \(Int(MicTapManager.ringCapacitySeconds)) s); future records the window after you press Listen.")
+                Text("Past slices the ring buffer that is already listening (up to \(Int(AudioWindow.capacitySeconds)) s); future records the window after you press Listen.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

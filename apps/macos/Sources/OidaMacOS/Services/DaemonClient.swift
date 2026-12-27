@@ -5,6 +5,7 @@ enum DaemonClientError: LocalizedError {
     case invalidURL(String)
     case requestFailed(Int, String)
     case emptyResponse
+    case refused(String)
 
     var errorDescription: String? {
         switch self {
@@ -14,6 +15,7 @@ enum DaemonClientError: LocalizedError {
             return "Invalid endpoint URL: \(value)"
         case .requestFailed(let statusCode, let detail):
             return "Daemon request failed (\(statusCode)): \(detail)"
+        case .refused(let reason): return reason
         case .emptyResponse:
             return "Daemon returned an empty response."
         }
@@ -23,16 +25,35 @@ enum DaemonClientError: LocalizedError {
 struct DaemonClient {
     private static let analysisTimeout: TimeInterval = 15 * 60
 
-    var baseURLString: String
-    var session: URLSession = .shared
+    let baseURLString: String
+    let session: URLSession
+    let binding: OwnerBinding
 
-    private var baseURL: URL {
+    init(baseURLString: String, session: URLSession? = nil, binding: OwnerBinding = OwnerBinding()) {
+        self.binding = binding
+        self.baseURLString = baseURLString
+        self.session = session ?? URLSession(configuration: .ephemeral, delegate: LocalDaemonDelegate(), delegateQueue: nil)
+    }
+
+    var baseURL: URL {
         get throws {
-            guard let url = URL(string: baseURLString.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-                throw DaemonClientError.invalidBaseURL(baseURLString)
+            let trimmed = baseURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let url = URL(string: trimmed), ["http", "https"].contains(url.scheme?.lowercased()),
+                  let host = url.host?.lowercased(), ["127.0.0.1", "localhost", "[::1]", "::1"].contains(host),
+                  url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+                  ["", "/"].contains(url.path), (1...65535).contains(url.port ?? 80) else {
+                throw DaemonClientError.invalidBaseURL("Use a loopback HTTP(S) origin.")
             }
             return url
         }
+    }
+
+    func verifiedOwner() async throws -> OwnerIdentity {
+        var request = URLRequest(url: try endpoint("/owner/identity"), cachePolicy: .reloadIgnoringLocalCacheData)
+        applyAuth(to: &request)
+        let owner: OwnerIdentity = try await receive(request)
+        try await binding.check(owner)
+        return owner
     }
 
     private var authToken: String? {
@@ -41,12 +62,26 @@ struct DaemonClient {
         return token?.isEmpty == false ? token : nil
     }
 
+    var requiresBearer: Bool { authToken != nil }
+
+    func listeningDocument(_ edit: ListeningEdit?) async throws -> ListeningDocument {
+        guard let edit else { return try await get("/listening") }
+        var request = URLRequest(url: try endpoint("/listening"))
+        request.httpMethod = "PUT"
+        request.setValue("application/json", forHTTPHeaderField: "content-type")
+        request.httpBody = try JSONEncoder().encode(edit)
+        applyAuth(to: &request)
+        return try await send(request)
+    }
+
     func health() async throws -> HealthResponse {
         try await get("/health")
     }
 
-    func warmEngine() async throws -> EngineStatusModel {
-        try await post("/engine/warm", payload: EmptyPayload())
+    func cancel(_ operationID: String) async throws -> Bool {
+        struct Cancellation: Decodable { let cancel_requested: Bool }
+        let result: Cancellation = try await post("/operations/\(operationID)/cancel", payload: EmptyPayload())
+        return result.cancel_requested
     }
 
     func backgroundStatus() async throws -> BackgroundStatusResponse {
@@ -148,14 +183,16 @@ struct DaemonClient {
         remember: Bool,
         sourceRoute: NativeSystemAudioRoutePayload?,
         captureDirection: String?,
+        privateDelivery: Bool = true,
         captureTrigger: String?,
         enabledSkillIDs: [String]? = nil,
-        songID: Bool = false
+        songID: Bool = false,
+        selection: ListeningSelection
     ) async throws -> NativeSystemAudioAnalyzeResponse {
         let payload = NativeSystemAudioAnalyzePayload(
             path: path,
             routePreset: routePreset,
-            privacyMode: "ephemeral",
+            privacyMode: privateDelivery ? "incognito" : "session",
             sourceLabel: "Native system audio",
             durationSeconds: durationSeconds,
             remember: remember,
@@ -163,7 +200,13 @@ struct DaemonClient {
             captureDirection: captureDirection,
             captureTrigger: captureTrigger,
             enabledSkillIDs: enabledSkillIDs,
-            songID: songID
+            songID: songID,
+            consent_granted: selection.consent,
+            audio_model: selection.audioModel,
+            model_id: selection.modelID,
+            listening_mode: selection.mode,
+            focus_question: selection.question,
+            operation_id: selection.operationID
         )
         return try await post(
             "/native/system-audio/analyze",
@@ -192,7 +235,8 @@ struct DaemonClient {
         captureSeconds: Double? = nil,
         captureTrigger: String? = nil,
         enabledSkillIDs: [String]? = nil,
-        songID: Bool = false
+        songID: Bool = false,
+        selection: ListeningSelection
     ) async throws -> ListenEventResponse {
         let payload = ListenEventPayload(
             path: path,
@@ -206,10 +250,18 @@ struct DaemonClient {
             captureSeconds: captureSeconds,
             captureTrigger: captureTrigger,
             enabledSkillIDs: enabledSkillIDs,
-            songID: songID
+            songID: songID,
+            consent_granted: selection.consent,
+            audio_model: selection.audioModel,
+            model_id: selection.modelID,
+            listening_mode: selection.mode,
+            focus_question: selection.question,
+            operation_id: selection.operationID,
+            response_mode: "full",
+            ephemeral_delivery: privacyMode == "incognito" && !songID
         )
         return try await post(
-            "/listen-event",
+            "/gateway/listen",
             payload: payload,
             timeoutInterval: Self.analysisTimeout
         )
@@ -222,8 +274,20 @@ struct DaemonClient {
         )
     }
 
-    func akouoSkills() async throws -> AkouoSkillsResponse {
-        try await get("/akouo/skills")
+    func listeningOptions() async throws -> ListeningOptions {
+        try await get("/listening/options")
+    }
+
+    func load(_ request: LoadModelRequest) async throws {
+        let model = request.audio_model
+        let response: LoadModelResponse = try await post(
+            "/engine/warm-selection", payload: request,
+            timeoutInterval: Self.analysisTimeout
+        )
+        guard response.status == "ready", response.model_id == model.model_id,
+              response.deployment_id == model.deployment_id, response.operation_id == request.operation_id else {
+            throw DaemonClientError.refused("The requested model did not report ready.")
+        }
     }
 
     func cleanupNativeSystemAudioTemp(deleteAll: Bool = true, dryRun: Bool = false) async throws -> NativeSystemAudioCleanupResponse {
@@ -269,13 +333,20 @@ struct DaemonClient {
     }
 
     private func send<T: Decodable>(_ request: URLRequest) async throws -> T {
+        let owner = try await verifiedOwner()
+        var bound = request
+        owner.apply(to: &bound)
+        return try await receive(bound)
+    }
+
+    private func receive<T: Decodable>(_ request: URLRequest) async throws -> T {
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw DaemonClientError.emptyResponse
         }
         guard (200..<300).contains(http.statusCode) else {
+            // Validation payloads can echo the focus question and audio path.
             let detail = (try? JSONDecoder().decode(DaemonErrorEnvelope.self, from: data).detail)
-                ?? String(data: data, encoding: .utf8)
                 ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
             throw DaemonClientError.requestFailed(http.statusCode, detail)
         }
@@ -287,7 +358,8 @@ struct DaemonClient {
 
     private func endpoint(_ path: String) throws -> URL {
         let base = try baseURL
-        guard let url = URL(string: path, relativeTo: base)?.absoluteURL else {
+        guard let url = URL(string: path, relativeTo: base)?.absoluteURL,
+              url.host == base.host, url.port == base.port, url.scheme == base.scheme else {
             throw DaemonClientError.invalidURL(path)
         }
         return url

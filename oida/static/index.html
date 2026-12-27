@@ -13,7 +13,7 @@
   </script>
   <link rel="icon" href="/static/icons/favicon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png" />
-  <link rel="stylesheet" href="/static/styles.css?v=30" />
+  <link rel="stylesheet" href="/static/styles.css?v=31" />
   <link rel="manifest" href="/static/manifest.webmanifest" />
 </head>
 <body>
@@ -84,6 +84,25 @@
 
         <div class="result-footer-shell">
           <div class="listen-control-box">
+            <div class="listen-options">
+              <select id="listeningMode" class="quiet-select" aria-label="Listening modality" disabled>
+                <option value="">Preset modes</option>
+              </select>
+              <select id="audioModel" class="quiet-select" aria-label="Audio model for this listen" disabled>
+                <option value="">Owner defaults</option>
+              </select>
+              <button class="pill-button small" id="loadSelection" type="button" hidden>Load</button>
+              <button class="pill-button small" id="focusToggle" type="button" aria-expanded="false" aria-controls="focusQuestion">+ Question</button>
+              <a class="foot-icon" href="#settings-listening" title="Edit LISTENING.md" aria-label="Edit LISTENING.md">
+                <svg class="ci" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M6 3h8l4 4v14H6Z M14 3v5h4 M9 12h6 M9 16h4"/></svg>
+              </a>
+            </div>
+            <input type="text" id="focusQuestion" hidden autocomplete="off" aria-label="Question for this listen only" placeholder="What should this listen focus on?" />
+            <div class="listen-options">
+              <label id="captureConsentLabel"><input type="checkbox" id="captureConsent" autocomplete="off" /><span id="captureConsentText">Allow this capture once</span></label>
+              <span class="settings-note" id="selectionNote" role="status"></span>
+            </div>
+            <p class="settings-note" id="captureNotice" hidden></p>
             <div class="listen-progress" id="listenProgress" hidden>
               <span class="phase-dot" id="phaseDot"></span>
               <span class="phase-label" id="listenPhaseText">Hearing</span>
@@ -322,16 +341,46 @@
         <p class="listening-identity-explainer">Declare this ear’s listening position: its conditions, intentions, fields of attention, relations, open questions, voice, and possibilities. The document can orient interpretive listening and grounded dialogue, but it is not evidence, apparatus, or permission and cannot override privacy, an AKOÚŌ route, or an active Covenant. Exact transcription stays literal.</p>
         <label class="listening-identity-editor" for="listeningIdentityText">
           <span class="sr-only">LISTENING.md contents</span>
-          <textarea id="listeningIdentityText" rows="13" maxlength="4000" spellcheck="true" placeholder="# Listening identity&#10;&#10;## Position&#10;Listen from / with / for…&#10;&#10;## Conditions and intentions&#10;Keep present…&#10;Try to…&#10;&#10;## Fields of attention and relations&#10;Attend especially to…&#10;Do not flatten…&#10;&#10;## Questions, voice, and possibilities&#10;Keep open…&#10;Speak, ask, or propose…"></textarea>
+          <textarea id="listeningIdentityText" rows="13" readonly spellcheck="true" aria-describedby="listeningIdentityNote listeningIdentityCount" placeholder="# Listening identity&#10;&#10;## Position&#10;Listen from / with / for…&#10;&#10;## Conditions and intentions&#10;Keep present…&#10;Try to…&#10;&#10;## Fields of attention and relations&#10;Attend especially to…&#10;Do not flatten…&#10;&#10;## Questions, voice, and possibilities&#10;Keep open…&#10;Speak, ask, or propose…"></textarea>
         </label>
         <div class="listening-identity-meta">
-          <span class="settings-note" id="listeningIdentityNote">Loading LISTENING.md…</span>
+          <span class="settings-note" id="listeningIdentityNote" role="status">Loading LISTENING.md…</span>
           <span class="listening-identity-count" id="listeningIdentityCount">0 / 4000</span>
         </div>
         <div class="listening-identity-save-row">
-          <span class="settings-note">Its text accompanies model-backed listening and conversation requests, including explicitly enabled external providers.</span>
-          <button class="pill-button" id="listeningIdentitySave" type="button">Save LISTENING.md</button>
+          <span class="settings-note">Changes apply to the next listen on this shared owner. External providers require separate text permission.</span>
+          <button class="pill-button small" id="listeningIdentityReload" type="button">Reload</button>
+          <button class="pill-button" id="listeningIdentitySave" type="button" disabled>Save LISTENING.md</button>
         </div>
+        <details class="agent-listening" id="agentPanel">
+          <summary>External listening · one WAV</summary>
+          <p class="settings-note">A subscription provider can receive and retain this audio. Oída keeps an operation receipt. The reading stays in this view.</p>
+          <div class="agent-actions">
+            <button type="button" id="agentCheck" class="pill-button small">Check local status</button>
+            <span id="agentAvailability" class="settings-note">Checks existing qualifications offline.</span>
+          </div>
+          <fieldset id="agentChoices" disabled hidden>
+            <legend class="sr-only">One external submission</legend>
+            <label>Qualified target <select class="quiet-select" id="agentTarget" autocomplete="off"></select></label>
+            <span class="settings-note" id="agentDeployment"></span>
+            <label>One WAV <input type="file" id="agentFile" accept=".wav,audio/wav,audio/x-wav" autocomplete="off" /></label>
+            <span class="settings-note">PCM16 · mono or stereo · 8–48 kHz · up to 60 seconds and 12 MB</span>
+            <label><input type="checkbox" id="agentConsent" autocomplete="off" /> I have consent to share this recording.</label>
+            <label><input type="checkbox" id="agentAudio" autocomplete="off" /> Send the audio once to the selected provider.</label>
+            <label><input type="checkbox" id="agentSpeech" autocomplete="off" /> Allow any speech in this audio to leave the device.</label>
+            <label><input type="checkbox" id="agentText" autocomplete="off" /> Allow selected text to leave the device.</label>
+            <div id="agentContext" hidden>
+              <input type="text" id="agentFocus" autocomplete="off" spellcheck="false" autocorrect="off" aria-label="External listening question" placeholder="Optional question for this WAV" />
+              <label><input type="checkbox" id="agentIdentity" autocomplete="off" /> Include the active excerpt of the owner's saved LISTENING.md.</label>
+            </div>
+          </fieldset>
+          <div class="agent-actions">
+            <button type="button" id="agentSend" class="pill-button" disabled hidden>Send once</button>
+            <button type="button" id="agentCancel" class="pill-button small" hidden>Cancel</button>
+            <span class="settings-note" id="agentStatus" role="status"></span>
+          </div>
+          <div id="agentReport" aria-live="polite" hidden></div>
+        </details>
       </section>
       <section class="settings-section" id="settings-engine" data-settings-section>
         <div class="settings-section-head"><h4>Engine</h4><span class="tab-note" id="engineNote">…</span></div>
@@ -481,6 +530,8 @@
   </dialog>
 
 </main>
-  <script src="/static/app.js?v=30"></script>
+  <script src="/static/owner.js?v=31"></script>
+  <script src="/static/agent-listening.js?v=31"></script>
+  <script src="/static/app.js?v=31"></script>
 </body>
 </html>

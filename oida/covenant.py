@@ -104,6 +104,7 @@ _VERB_ALIASES: list[tuple[str, str]] = [
 
 _SOURCE_ALIASES = {
     "microphone": "microphone", "mic": "microphone", "micrófono": "microphone", "microfono": "microphone",
+    "daw": "daw-bus", "daw-bus": "daw-bus", "daw bus": "daw-bus",
     "system output": "system-output", "system-output": "system-output", "system": "system-output",
     "salida del sistema": "system-output", "sistema": "system-output",
     "file": "file", "files": "file", "archivo": "file", "archivos": "file",
@@ -328,6 +329,7 @@ def parse_covenant(text: str, *, fallback_name: str = "covenant") -> Covenant:
 _PASS_BY_ASPECT = {
     "transcript": {"transcribe"},
     "speaker-identity": {"transcribe", "speech"},
+    "affect": {"speech", "music"},  # Both recipes solicit affective interpretation.
     "events": {"events"},
     "song-identity": set(),  # enforced at the songid toggle, not a MOSS pass
 }
@@ -350,6 +352,7 @@ class CovenantEngine:
     def refuse_source(self, source_type: str) -> str | None:
         """Return the refusing rule text when the covenant refuses this source."""
         normalized = {
+            "daw_bus": "daw-bus",
             "live_input": "microphone",
             "system_output": "system-output",
             "buffer": "microphone",
@@ -571,6 +574,16 @@ class CovenantEngine:
                     "speech_content": True,
                     "withheld": True,
                 }
+        if "affect" in aspects:
+            # The host may already have run these tasks before admission.
+            for section in ("music", "speech"):
+                _drop(section, "do_not_reveal", "affect")
+            observations = redacted.get("host_observations")
+            if isinstance(observations, list):
+                kept = [o for o in observations if not isinstance(o, dict) or o.get("category") != "interpreted"]
+                if len(kept) < len(observations):
+                    redacted["host_observations"] = kept
+                    withheld.append({"rule": "do_not_reveal", "subject": "affect", "count": len(observations) - len(kept)})
         if "music" in classes:
             _drop("music", "ignore", "music")
         if "events" in aspects:
@@ -593,12 +606,22 @@ class CovenantEngine:
             return command_output, []
         redacted = json.loads(json.dumps(command_output))
         withheld: list[dict[str, Any]] = []
+        from harness.akouo.command import summarize_visible_claims, synthesize_claims
+
         summary = redacted.get("claim_summary")
         if isinstance(summary, dict):
             dropped = summary.get("interpreted") or []
             if dropped:
                 withheld.append({"rule": "do_not_reveal", "subject": "affect", "count": len(dropped)})
                 summary["interpreted"] = []
+                redacted["synthesis"] = synthesize_claims(summary, redacted.get("command", "/listen"))
+        # A serialized command repeats the claims and their visible text in
+        # every mode. Rebuild the display text from the permitted categories.
+        for output in redacted.get("outputs") or []:
+            claims = output.get("listening_claims") if isinstance(output, dict) else None
+            if isinstance(claims, dict):
+                claims["interpreted"] = []
+                output["what_appears"] = summarize_visible_claims(claims)
         return redacted, withheld
 
     # -- location -------------------------------------------------------------
@@ -640,7 +663,10 @@ class CovenantEngine:
         return None
 
     def forbids_song_identity(self) -> bool:
-        return "song-identity" in self._withheld_aspects()
+        return "song-identity" in self._withheld_aspects() or "music" in self._ignored_classes()
+
+    def forbids_spectral_detail(self) -> bool:
+        return "spectral-detail" in self._withheld_aspects()
 
     # -- the record ------------------------------------------------------------
     def event_block(self, *, rules_applied: list[str], withheld: list[dict[str, Any]]) -> dict[str, Any]:

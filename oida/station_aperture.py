@@ -77,6 +77,7 @@ def capabilities():
 
 class PreviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    consent_granted: bool = False
     aperture: Aperture
     path: str | None = Field(default=None, min_length=1, max_length=4096)
     seconds: float = Field(default=10, gt=0, le=60)
@@ -210,6 +211,7 @@ def prepare(req, *, root, preflight):
         path = Path(req.path).expanduser()
         if not path.is_file() or path.stat().st_size > 96 * 1024**2:
             raise ValueError("Aperture source must be a regular file within 96 MiB")
+        preflight(path)
         with path.open("rb") as source:
             raw = source.read(96 * 1024**2 + 1)
         if len(raw) > 96 * 1024**2:

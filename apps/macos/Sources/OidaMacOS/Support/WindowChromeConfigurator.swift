@@ -468,7 +468,7 @@ private struct TitlebarSourceMenu: View {
                 .font(.system(size: 13, weight: .semibold))
 
             if source == "file" {
-                Text("Add an audio or video file to the current listening session.")
+                Text("Choose an audio or video file for a private reading.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -516,7 +516,7 @@ private struct TitlebarSourceMenu: View {
 
     private var directionControl: some View {
         HStack(spacing: 3) {
-            directionButton("past", symbol: "arrow.counterclockwise", help: "Use the preceding buffer")
+            directionButton("past", symbol: "arrow.counterclockwise", help: "Use Past after arming the input in the floating listener")
             directionButton("future", symbol: "arrow.clockwise", help: "Record after Listen")
         }
     }

@@ -14,24 +14,27 @@ final class WebViewHolder: ObservableObject {
 struct ContentView: View {
     @EnvironmentObject private var store: ShellStore
     @StateObject private var web = WebViewHolder()
-    @State private var reloadToken = 0
 
     var body: some View {
         ZStack {
-            DashboardWebView(
-                urlString: store.daemonBaseURL,
-                reloadToken: reloadToken,
-                holder: web,
-                nativeState: dashboardNativeState,
-                onShellMessage: handleShellMessage
-            )
-            .id(store.daemonBaseURL)
-            // A small continuation of the same shell surface gives the native
-            // titlebar the calmer Codex-like vertical margin without adding a
-            // second toolbar row or disturbing the centered session title.
-            .padding(.top, 4)
-
-            if !store.daemonOnline {
+            if store.daemonOnline && store.requiresBearer {
+                VStack(spacing: 12) {
+                    Text("Authenticated owner · \(store.ownerLabel ?? "Oída")")
+                    Text("The browser cannot use the app’s bearer token. Use the floating listener and the private editor here.")
+                        .foregroundStyle(.secondary)
+                    Button("Show floating listener") { store.showFloatingListener() }
+                    ListeningIdentityEditor()
+                }
+            } else if store.daemonOnline {
+                DashboardWebView(
+                    urlString: store.daemonBaseURL,
+                    holder: web,
+                    nativeState: dashboardNativeState,
+                    onShellMessage: handleShellMessage
+                )
+                .id(store.daemonBaseURL)
+                .padding(.top, 4)
+            } else {
                 offlineOverlay
             }
         }
@@ -51,16 +54,21 @@ struct ContentView: View {
             onChangeCaptureSeconds: { store.selectedCaptureSeconds = $0 },
             onChangeDirection: { store.selectedDirection = $0 },
             onChooseFile: {
-                store.selectedSource = "file"
-                Task { await store.listenNow(source: "file") }
+                guard !store.isListenBusy else { return }
+                if let page = web.webView {
+                    // Collect exactly the model, mode and one-shot question
+                    // the operator selected in this dashboard.
+                    page.evaluateJavaScript("window.oidaSelectSource?.('file'); document.getElementById('listenButton')?.click();")
+                } else {
+                    store.selectedSource = "file"
+                    store.showFloatingListener()
+                    store.listenNow(source: "file")
+                }
             },
             onToggleFloating: { store.toggleFloatingListener() },
             onOpenSettings: { store.presentSettings() },
             onToggleRight: { toggleDashboardSidebar("right") }
         ))
-        .onChange(of: store.daemonOnline) { online in
-            if online { reloadToken += 1 }
-        }
     }
 
     private var chromeBackgroundColor: Color {
@@ -71,16 +79,23 @@ struct ContentView: View {
 
     private var offlineOverlay: some View {
         VStack(spacing: 12) {
-            Text("daemon offline")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.secondary)
-            Button(store.isStartingDaemon ? "Starting…" : "Start daemon") {
-                Task {
-                    await store.startDaemon()
-                    reloadToken += 1
+            if let owner = store.ownerToPair {
+                Text("Connect to workspace \(owner.label)?")
+                Text("Binding \(owner.binding.prefix(12)) · \(store.daemonBaseURL)")
+                    .foregroundStyle(.secondary)
+                Button("Connect for this session") { Task { await store.pairOwner(owner) } }
+            } else {
+                Text(store.errorMessage ?? "Connecting to Oída…")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: 380)
+                if store.canStartDaemon {
+                    Button(store.isStartingDaemon ? "Starting…" : "Start daemon") {
+                        Task { await store.startDaemon() }
+                    }
+                    .disabled(store.isStartingDaemon)
                 }
             }
-            .disabled(store.isStartingDaemon)
         }
         .padding(28)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -88,6 +103,7 @@ struct ContentView: View {
 
     private var dashboardNativeState: DashboardNativeState {
         DashboardNativeState(
+            latestReading: store.dashboardReading,
             phase: store.listeningPhase.rawValue,
             source: store.selectedSource,
             preset: store.selectedPreset,
@@ -96,8 +112,8 @@ struct ContentView: View {
             progress: store.listeningProgress,
             secondsRemaining: store.listeningSecondsRemaining,
             status: store.listeningStatusText,
-            error: store.errorMessage,
-            eventId: store.floatingEvent?.id ?? store.latestEvent?.id,
+            error: store.dashboardError ?? store.errorMessage,
+            eventId: store.dashboardReading?.id ?? store.latestEvent?.id,
             logs: store.daemonLogLines,
             customMode: store.customSkillIDs != nil,
             selectedSkillIDs: store.customSkillIDs,
@@ -163,16 +179,13 @@ struct ContentView: View {
             }
             store.registerHotkeys()
         case "listen":
-            Task {
-                await store.listenNow(
-                    seconds: message.seconds,
-                    preset: message.preset,
-                    source: message.source,
-                    direction: message.direction,
-                    enabledSkillIDs: message.customMode == true ? message.selectedSkillIDs : nil,
-                    musicID: message.musicIDEnabled
-                )
-            }
+            store.listenNow(
+                seconds: message.seconds, preset: message.preset,
+                source: message.source, direction: message.direction,
+                enabledSkillIDs: message.customMode == true ? message.selectedSkillIDs : nil,
+                musicID: message.musicIDEnabled,
+                dashboard: message.selection
+            )
         case "stop":
             store.stopListening()
         default:
@@ -183,7 +196,6 @@ struct ContentView: View {
 
 struct DashboardWebView: NSViewRepresentable {
     let urlString: String
-    let reloadToken: Int
     let holder: WebViewHolder
     let nativeState: DashboardNativeState
     let onShellMessage: (DashboardShellMessage) -> Void
@@ -194,6 +206,7 @@ struct DashboardWebView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
         // Tell the page it runs inside the native shell (reveals the shell-action
         // icons in its right rail) and receive those actions back.
@@ -206,6 +219,7 @@ struct DashboardWebView: NSViewRepresentable {
         controller.add(context.coordinator, name: "oidaShell")
         configuration.userContentController = controller
 
+        context.coordinator.ownerURL = URL(string: urlString)
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.uiDelegate = context.coordinator
         webView.navigationDelegate = context.coordinator
@@ -217,7 +231,6 @@ struct DashboardWebView: NSViewRepresentable {
         if let url = URL(string: urlString) {
             webView.load(URLRequest(url: url))
         }
-        context.coordinator.lastReloadToken = reloadToken
         return webView
     }
 
@@ -225,12 +238,6 @@ struct DashboardWebView: NSViewRepresentable {
         holder.webView = webView
         context.coordinator.onShellMessage = onShellMessage
         context.coordinator.push(nativeState, to: webView)
-        if context.coordinator.lastReloadToken != reloadToken {
-            context.coordinator.lastReloadToken = reloadToken
-            if let url = URL(string: urlString) {
-                webView.load(URLRequest(url: url))
-            }
-        }
     }
 
     static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
@@ -238,13 +245,33 @@ struct DashboardWebView: NSViewRepresentable {
     }
 
     final class Coordinator: NSObject, WKUIDelegate, WKNavigationDelegate, WKScriptMessageHandler {
-        var lastReloadToken = 0
         var onShellMessage: ((DashboardShellMessage) -> Void)?
         var pendingNativeState: DashboardNativeState?
-        private var lastNativeState: DashboardNativeState?
+        private var lastNativeState: Data?
+        var ownerURL: URL?
+
+        private func isOwner(_ url: URL?) -> Bool {
+            guard let ownerURL, let url else { return false }
+            return url.host == ownerURL.host && url.scheme == ownerURL.scheme && url.port == ownerURL.port
+                && url.user == nil && url.password == nil
+        }
+
+        private func isDashboard(_ url: URL?) -> Bool {
+            isOwner(url) && (url?.path == "/" || url?.path == "")
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
+        ) {
+            let allowed = navigationAction.targetFrame == nil || isOwner(navigationAction.request.url)
+            decisionHandler(allowed ? .allow : .cancel)
+        }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard let shellMessage = DashboardShellMessage(body: message.body) else { return }
+            guard message.frameInfo.isMainFrame, isDashboard(message.frameInfo.request.url),
+                  let shellMessage = DashboardShellMessage(body: message.body) else { return }
             if shellMessage.action == "reload" {
                 message.webView?.reload()
                 return
@@ -260,18 +287,18 @@ struct DashboardWebView: NSViewRepresentable {
 
         func push(_ state: DashboardNativeState, to webView: WKWebView, force: Bool = false) {
             pendingNativeState = state
-            guard force || state != lastNativeState else { return }
-            guard !webView.isLoading else { return }
-            guard let data = try? JSONEncoder().encode(state),
+            guard !webView.isLoading, isDashboard(webView.url) else { return }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            guard let data = try? encoder.encode(state), force || data != lastNativeState,
                   let json = String(data: data, encoding: .utf8) else { return }
             webView.evaluateJavaScript("window.oidaNativeState?.(\(json));") { [weak self] _, error in
                 guard error == nil else { return }
-                self?.lastNativeState = state
+                self?.lastNativeState = data
             }
         }
 
-        // Allow the dashboard's mic recording without a browser prompt; the
-        // OS-level microphone permission still applies.
+        // Keep browser consent separate from the operating system grant.
         func webView(
             _ webView: WKWebView,
             requestMediaCapturePermissionFor origin: WKSecurityOrigin,
@@ -279,9 +306,7 @@ struct DashboardWebView: NSViewRepresentable {
             type: WKMediaCaptureType,
             decisionHandler: @escaping @MainActor @Sendable (WKPermissionDecision) -> Void
         ) {
-            let localHosts = Set(["127.0.0.1", "localhost", "::1"])
-            let isLocalDashboard = localHosts.contains(origin.host.lowercased())
-            decisionHandler(type == .microphone && isLocalDashboard ? .grant : .deny)
+            decisionHandler(type == .microphone && frame.isMainFrame && isDashboard(frame.request.url) ? .prompt : .deny)
         }
 
         // target=_blank links (API docs, health) open in the default browser
@@ -292,7 +317,7 @@ struct DashboardWebView: NSViewRepresentable {
             for navigationAction: WKNavigationAction,
             windowFeatures: WKWindowFeatures
         ) -> WKWebView? {
-            if let url = navigationAction.request.url {
+            if let url = navigationAction.request.url, let scheme = url.scheme, ["http", "https"].contains(scheme) {
                 NSWorkspace.shared.open(url)
             }
             return nil

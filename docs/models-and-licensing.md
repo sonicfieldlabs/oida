@@ -13,7 +13,7 @@ recordings, provider services, or generated material.
 
 ## MOSS-Audio
 
-The embedded `mac-mps` and external `cuda-server` paths integrate with
+The embedded `mac-mps` and loopback-only `cuda-server` paths integrate with
 [MOSS-Audio](https://github.com/OpenMOSS/MOSS-Audio), developed by the
 OpenMOSS team. Oída's current embedded path is developed and tested first with
 the four released MOSS-Audio checkpoints:

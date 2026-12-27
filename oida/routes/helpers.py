@@ -428,13 +428,7 @@ def _require_existing_path(path: str | Path) -> Path:
     return resolved
 
 
-def _rerun_segment(
-    event: dict[str, object],
-    *,
-    path_override: str | None = None,
-    privacy_mode: str | None = None,
-    raw_audio_policy: str | None = None,
-) -> tuple[Path, AudioSegment, PrivacyMode, RawAudioPolicy]:
+def _rerun_path(event: dict[str, object], path_override: str | None = None) -> Path:
     segment = event.get("segment") if isinstance(event.get("segment"), dict) else {}
     data_ref = (
         segment.get("data_ref") if isinstance(segment.get("data_ref"), dict) else {}
@@ -449,7 +443,18 @@ def _rerun_segment(
         raise ValueError(f"route rerun audio path does not exist: {path}")
     if not path.is_file():
         raise ValueError(f"route rerun audio path is not a file: {path}")
+    return path
 
+
+def _rerun_segment(
+    event: dict[str, object],
+    *,
+    path_override: str | None = None,
+    privacy_mode: str | None = None,
+    raw_audio_policy: str | None = None,
+) -> tuple[Path, AudioSegment, PrivacyMode, RawAudioPolicy]:
+    path = _rerun_path(event, path_override)
+    segment = event.get("segment") if isinstance(event.get("segment"), dict) else {}
     resolved_privacy = _privacy_mode(
         str(
             privacy_mode

@@ -2,18 +2,10 @@ import AVFoundation
 import Foundation
 
 enum MicTapError: LocalizedError {
-    case notCapturing
-    case emptyBuffer
     case unsupportedFormat
-    case directoryUnavailable
 
     var errorDescription: String? {
-        switch self {
-        case .notCapturing: return "The microphone tap is not running."
-        case .emptyBuffer: return "No microphone audio is buffered yet."
-        case .unsupportedFormat: return "The microphone format is not supported."
-        case .directoryUnavailable: return "Could not create the audio directory."
-        }
+        "The audio format is not supported."
     }
 }
 
@@ -22,31 +14,25 @@ enum MicTapError: LocalizedError {
 final class MicTapManager: @unchecked Sendable {
     var onLevel: (@Sendable (Double) -> Void)?
 
-    /// How much past the ring can hold. Raised from 30 s so past-direction
-    /// listens can reach back up to two minutes (~23 MB of float32 mono).
-    static let ringCapacitySeconds: Double = 120
-
     private let engine = AVAudioEngine()
     private let queue = DispatchQueue(label: "org.sonicfield.oida.mic-tap")
-    private var ringSamples: [Float] = []
-    private var ringSampleRate: Double = 48_000
-    private let ringMaxSeconds: Double = MicTapManager.ringCapacitySeconds
+    private var window = AudioWindow()
     private(set) var isCapturing = false
 
-    /// Seconds of audio actually sitting in the ring right now.
-    var bufferedSeconds: Double {
-        queue.sync { ringSampleRate > 0 ? Double(ringSamples.count) / ringSampleRate : 0 }
+    var progress: (duration: Double, complete: Bool) {
+        queue.sync { (window.duration, window.isComplete) }
     }
 
-    func start() throws {
+    func snapshot(seconds: Double) throws -> CapturedAudio {
+        try queue.sync { try window.snapshot(seconds: seconds) }
+    }
+
+    func start(nextSeconds: Double?) throws {
         guard !isCapturing else { return }
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0 else { throw MicTapError.unsupportedFormat }
-        queue.sync {
-            ringSamples.removeAll(keepingCapacity: true)
-            ringSampleRate = format.sampleRate
-        }
+        queue.sync { window.arm(nextSeconds: nextSeconds) }
         input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
             self?.ingest(buffer)
         }
@@ -56,7 +42,7 @@ final class MicTapManager: @unchecked Sendable {
         } catch {
             input.removeTap(onBus: 0)
             engine.stop()
-            queue.sync { ringSamples.removeAll(keepingCapacity: true) }
+            queue.sync { window.clear() }
             throw error
         }
         isCapturing = true
@@ -67,41 +53,7 @@ final class MicTapManager: @unchecked Sendable {
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         isCapturing = false
-        queue.sync { ringSamples.removeAll(keepingCapacity: true) }
-    }
-
-    func writeRecentAudio(seconds: Double, audioDirectory: URL = oidaAudioDirectory()) throws -> URL {
-        guard isCapturing else { throw MicTapError.notCapturing }
-        let requestedSeconds = max(0.25, min(seconds, ringMaxSeconds))
-        let snapshot: (samples: [Float], sampleRate: Double) = queue.sync {
-            let frameCount = min(ringSamples.count, max(1, Int(round(requestedSeconds * ringSampleRate))))
-            guard frameCount > 0 else { return ([], ringSampleRate) }
-            return (Array(ringSamples.suffix(frameCount)), ringSampleRate)
-        }
-        guard !snapshot.samples.isEmpty else { throw MicTapError.emptyBuffer }
-
-        do {
-            try FileManager.default.createDirectory(at: audioDirectory, withIntermediateDirectories: true)
-        } catch {
-            throw MicTapError.directoryUnavailable
-        }
-        let fileName = "\(Self.timestamp())-oida-mic-input-\(Int(round(requestedSeconds)))s.wav"
-        let output = audioDirectory.appendingPathComponent(fileName)
-
-        guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: snapshot.sampleRate, channels: 1, interleaved: false),
-              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(snapshot.samples.count)),
-              let channel = buffer.floatChannelData?[0] else {
-            throw MicTapError.unsupportedFormat
-        }
-        buffer.frameLength = AVAudioFrameCount(snapshot.samples.count)
-        snapshot.samples.withUnsafeBufferPointer { pointer in
-            if let base = pointer.baseAddress {
-                channel.update(from: base, count: snapshot.samples.count)
-            }
-        }
-        let file = try AVAudioFile(forWriting: output, settings: format.settings)
-        try file.write(from: buffer)
-        return output
+        queue.sync { window.clear() }
     }
 
     private func ingest(_ buffer: AVAudioPCMBuffer) {
@@ -121,21 +73,9 @@ final class MicTapManager: @unchecked Sendable {
         let rms = (energy / Double(frames)).squareRoot()
         onLevel?(min(1.0, rms * 3.2))
         let capturedMono = mono
+        let sampleRate = buffer.format.sampleRate
         queue.async { [weak self] in
-            guard let self else { return }
-            self.ringSamples.append(contentsOf: capturedMono)
-            let maxFrames = max(1, Int(round(self.ringSampleRate * self.ringMaxSeconds)))
-            if self.ringSamples.count > maxFrames {
-                self.ringSamples.removeFirst(self.ringSamples.count - maxFrames)
-            }
+            self?.window.append(capturedMono, sampleRate: sampleRate)
         }
-    }
-
-    private static func timestamp() -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "yyyyMMdd'T'HHmmssSSS'Z'"
-        return formatter.string(from: Date())
     }
 }

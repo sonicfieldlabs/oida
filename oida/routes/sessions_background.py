@@ -8,6 +8,8 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException, Query
 
 from oida.privacy import redact_event_audio_for_policy
+from oida.routes.captures import analyze_capture, capture_controls, live_capture_guard
+from oida.routes.perception_policy import check_input, check_window
 from oida.routes.models import (
     BackgroundCaptureRequest,
     BackgroundConfigRequest,
@@ -27,14 +29,12 @@ from oida.system_audio import system_audio_status_dict
 
 def build_router(ctx) -> APIRouter:
     router = APIRouter()
-    analyze_capture = ctx.analyze_capture
     apply_current_conversation_covenant = ctx.apply_current_conversation_covenant
     background = ctx.background
     broadcaster = ctx.broadcaster
     covenant_store = ctx.covenant_store
     find_listening_event = ctx.find_listening_event
     live = ctx.live
-    memory = ctx.memory
     remember_event = ctx.remember_event
 
     @router.get("/sources")
@@ -49,11 +49,21 @@ def build_router(ctx) -> APIRouter:
     def background_status_endpoint() -> dict[str, object]:
         return background.status()
 
+    def admit_capture_request(source, seconds, consent):
+        source_type = {"mic": "live_input", "file": "file"}.get(
+            str(source or "system").strip().lower(), "system_output"
+        )
+        checker = covenant_store.engine()
+        check_input(checker, source_type, consent)
+        check_window(checker, seconds or background.config.default_capture_seconds)
+
     @router.post("/background/capture-request")
     def background_capture_request_endpoint(
         req: CaptureRequestBody,
     ) -> dict[str, object]:
+        admit_capture_request(req.source, req.seconds, req.consent_granted)
         request = background.request_capture(
+            controls=capture_controls(req),
             seconds=req.seconds,
             route_preset=req.route_preset,
             direction=req.direction,
@@ -70,7 +80,8 @@ def build_router(ctx) -> APIRouter:
     ) -> dict[str, object]:
         request = background.claim_capture_request(req.id)
         if request:
-            broadcaster.publish("capture_claimed", request)
+            admit_capture_request(request["source"], request["seconds"], request.get("consent_granted", False))
+            broadcaster.publish("capture_claimed", {"id": request["id"], "status": "claimed"})
         return {"capture_request": request, "claimed": bool(request)}
 
     @router.post("/background/capture-request/cancel")
@@ -345,46 +356,20 @@ def build_router(ctx) -> APIRouter:
                 else background.config.default_capture_seconds
             )
             preset_id = req.route_preset or background.config.default_route_preset
-            capture = live.capture_last(session_id, seconds)
+            before_write = live_capture_guard(ctx, session_id, seconds, req.consent_granted)
+            capture = live.capture_last(session_id, seconds, before_write=before_write)
             analyzed = analyze_capture(
-                capture,
-                preset_id,
-                privacy_mode="incognito"
-                if background.config.incognito
-                else "ephemeral",
-                enabled_skill_ids=req.enabled_skill_ids,
-                disabled_skill_ids=req.disabled_skill_ids,
-                song_id=req.song_id,
+                ctx, capture, req, preset_id,
+                remember=req.remember or background.config.save_events_by_default,
             )
-            event = (
-                analyzed.get("listening_event")
-                if isinstance(analyzed.get("listening_event"), dict)
-                else None
-            )
-            trace = None
-            should_remember = (
-                req.remember or background.config.save_events_by_default
-            ) and not background.config.incognito
-            if should_remember and event:
-                retention_checker = covenant_store.engine()
-                memory_refusal = (
-                    retention_checker.forbids_retention("memory")
-                    if retention_checker is not None
-                    else None
-                )
-                if memory_refusal:
-                    event.setdefault("covenant", {}).setdefault("withheld", []).append(
-                        {"rule": "do_not_retain", "subject": "memory", "count": 1}
-                    )
-                else:
-                    trace = memory.remember(event, tags=["background-capture"])
-                    event.setdefault("memory", {})["saved_trace_id"] = trace["id"]
             return {
                 "action_id": action_id,
                 **analyzed,
-                "trace": trace,
                 "background": background.status(),
             }
+        except HTTPException:
+            background.fail_action("Capture withheld or unavailable")
+            raise
         except (RuntimeError, ValueError) as exc:
             background.fail_action(str(exc))
             raise HTTPException(status_code=400, detail=str(exc)) from exc

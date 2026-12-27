@@ -3,7 +3,7 @@ import SwiftUI
 
 /// The floating listener is deliberately not a window: a borderless,
 /// transparent, non-activating panel whose visible body is the listening box
-/// and the controls that surround it on hover. It floats over every space,
+/// and the controls that surround it. It floats over every space,
 /// never steals focus from the app being listened to, and is dragged by
 /// grabbing the box.
 @MainActor
@@ -51,7 +51,7 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
             return panel
         }
         let panel = FloatingListenerPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 344, height: 320),
+            contentRect: NSRect(x: 0, y: 0, width: 422, height: 320),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false

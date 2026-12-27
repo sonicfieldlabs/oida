@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,10 @@ import urllib.request
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--app", type=Path)
+    parser.add_argument("--archive", type=Path)
+    args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix="oida-release-smoke-") as directory:
         scratch = Path(directory)
@@ -87,6 +92,9 @@ def main() -> int:
                         "scripts/release_smoke.py",
                         "--server",
                         server,
+                        "--mutating",
+                        *(["--app", str(args.app)] if args.app else []),
+                        *(["--archive", str(args.archive)] if args.archive else []),
                         "--expect-profile",
                         "stub",
                     ],

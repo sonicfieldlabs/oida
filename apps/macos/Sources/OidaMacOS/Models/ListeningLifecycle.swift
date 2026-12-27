@@ -8,7 +8,8 @@ enum ListeningPhase: String, Codable {
     case failed
 }
 
-struct DashboardNativeState: Codable, Equatable {
+struct DashboardNativeState: Encodable {
+    let latestReading: ListeningEventSummary?
     let phase: String
     let source: String
     let preset: String
@@ -31,6 +32,7 @@ struct DashboardNativeState: Codable, Equatable {
 }
 
 struct DashboardShellMessage {
+    let selection: ListeningSelection
     let action: String
     let source: String?
     let preset: String?
@@ -46,6 +48,7 @@ struct DashboardShellMessage {
 
     init?(body: Any) {
         if let action = body as? String {
+            selection = ListeningSelection()
             self.action = action
             source = nil
             preset = nil
@@ -63,6 +66,21 @@ struct DashboardShellMessage {
         guard let payload = body as? [String: Any], let action = payload["action"] as? String else {
             return nil
         }
+        var selection = ListeningSelection()
+        if let raw = payload["consentGranted"] {
+            guard let value = raw as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() else { return nil }
+            selection.consent = value.boolValue
+        }
+        selection.mode = payload["listeningMode"] as? String
+        selection.question = payload["focusQuestion"] as? String
+        selection.modelID = payload["modelId"] as? String
+        if let value = payload["audioModel"], !(value is NSNull) {
+            guard JSONSerialization.isValidJSONObject(value),
+                  let data = try? JSONSerialization.data(withJSONObject: value),
+                  let selector = try? JSONDecoder().decode(AudioModelSelector.self, from: data) else { return nil }
+            selection.audioModel = selector
+        }
+        self.selection = selection
         self.action = action
         source = payload["source"] as? String
         preset = payload["preset"] as? String

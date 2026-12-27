@@ -5,13 +5,29 @@ import UniformTypeIdentifiers
 
 @MainActor
 final class ShellStore: ObservableObject {
-    @Published var daemonBaseURL: String {
-        didSet {
-            let trimmed = daemonBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            UserDefaults.standard.set(trimmed, forKey: Defaults.daemonBaseURL)
-            client = DaemonClient(baseURLString: trimmed)
-        }
+    @Published var enableDAW = UserDefaults.standard.bool(forKey: "oida.enableDAW") {
+        didSet { UserDefaults.standard.set(enableDAW, forKey: "oida.enableDAW") }
     }
+    var dawSocket: String { ProcessInfo.processInfo.environment["OIDA_DAW_SOCKET"] ?? "~/.oida/daw.sock" }
+    var dawEnabledByEnvironment: Bool { ProcessInfo.processInfo.environment["OIDA_DAW_ENABLE"] == "1" }
+    @Published var permitSourceOnce = false
+    @Published private(set) var dashboardError: String?
+    let daemonBaseURL: String
+    @Published private(set) var ownerToPair: OwnerIdentity?
+    @Published private(set) var ownerLabel: String?
+    @Published private(set) var canStartDaemon = false
+    @Published private(set) var models: [ListeningModel] = []
+    @Published private(set) var modes: [String] = []
+    @Published var selectedModel: ListeningModel?
+    @Published var selectedMode: String?
+    @Published private(set) var loadingModel = false
+    @Published private(set) var cancelling = false
+    private var currentOperationID: String?
+    @Published private(set) var armedSource: String?
+    @Published private(set) var isArming = false
+    @Published private(set) var floatingError: String?
+    @Published private(set) var floatingRequestedModel: String?
+    @Published private(set) var dashboardReading: ListeningEventSummary?
     @Published var health: HealthResponse?
     @Published var background: BackgroundStatusResponse?
     @Published var liveSignal: LiveSignalResponse?
@@ -36,7 +52,6 @@ final class ShellStore: ObservableObject {
     @Published var isRefreshing = false
     @Published var isCapturing = false
     @Published var isRerunningRoute = false
-    @Published var isAnalyzingNativeSystemAudio = false
     @Published var latestNativeSystemAudioTempPath: String?
     @Published var nativeSystemAudioTempStatus: NativeSystemAudioTempStatusResponse?
     @Published var isCleaningNativeSystemAudioTemp = false
@@ -88,6 +103,7 @@ final class ShellStore: ObservableObject {
     @Published var currentSessionName = ""
     @Published var selectedSource: String {
         didSet {
+            if oldValue != selectedSource { permitSourceOnce = false; disarmPast() }
             UserDefaults.standard.set(selectedSource, forKey: Defaults.listenSource)
         }
     }
@@ -95,6 +111,7 @@ final class ShellStore: ObservableObject {
         didSet {
             UserDefaults.standard.set(selectedPreset, forKey: Defaults.routePreset)
             if oldValue != selectedPreset {
+                permitSourceOnce = false
                 customSkillIDs = nil
             }
         }
@@ -104,27 +121,25 @@ final class ShellStore: ObservableObject {
     /// "future" records the window after it.
     @Published var selectedDirection: String {
         didSet {
+            if oldValue != selectedDirection { permitSourceOnce = false; disarmPast() }
             UserDefaults.standard.set(selectedDirection, forKey: Defaults.listenDirection)
         }
     }
     @Published var selectedCaptureSeconds: Double {
         didSet {
+            if oldValue != selectedCaptureSeconds { permitSourceOnce = false }
             UserDefaults.standard.set(selectedCaptureSeconds, forKey: Defaults.captureSeconds)
         }
     }
 
-    private var client: DaemonClient
+    private let client: DaemonClient
     private let supervisor = DaemonSupervisor()
     private let systemAudioTap = SystemAudioTapManager()
     private let micTap = MicTapManager()
     private var pollingTask: Task<Void, Never>?
     private var listenTask: Task<Void, Never>?
-    private var micTapStartedAt: Date?
     private var floatingPanel: FloatingPanelController?
     private var hasBootstrapped = false
-    private var hasEstablishedFloatingEventBaseline = false
-    private var floatingEventBaselineId: String?
-    private var hasRequestedLaunchPrewarm = false
     private var claimedCaptureRequestIds: Set<String> = []
 
     init() {
@@ -137,13 +152,13 @@ final class ShellStore: ObservableObject {
         customSkillIDs = nil
         musicIDEnabled = UserDefaults.standard.bool(forKey: Defaults.musicIDEnabled)
         appearanceMode = UserDefaults.standard.string(forKey: Defaults.appearanceMode) == "dark" ? "dark" : "light"
-        selectedDirection = UserDefaults.standard.string(forKey: Defaults.listenDirection) ?? "past"
+        selectedDirection = UserDefaults.standard.string(forKey: Defaults.listenDirection) ?? "future"
         let savedSeconds = UserDefaults.standard.double(forKey: Defaults.captureSeconds)
-        selectedCaptureSeconds = savedSeconds > 0 ? savedSeconds : 10
+        selectedCaptureSeconds = (0.25...AudioWindow.capacitySeconds).contains(savedSeconds) ? savedSeconds : 10
         client = DaemonClient(baseURLString: url)
         micTap.onLevel = { [weak self] level in
             Task { @MainActor in
-                self?.micLevel = level
+                if self?.micTap.isCapturing == true { self?.micLevel = level }
             }
         }
         supervisor.onLogLine = { [weak self] line in
@@ -157,6 +172,7 @@ final class ShellStore: ObservableObject {
             self?.nativeSystemAudioState = state
             switch state {
             case .failed(let reason):
+                if self?.armedSource == "system" { self?.disarmPast() }
                 self?.appendDaemonLog("System audio tap failed: \(reason)")
             case .unavailable(let reason):
                 self?.appendDaemonLog("System audio tap unavailable: \(reason)")
@@ -187,7 +203,7 @@ final class ShellStore: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.supervisor.stop()
+                self?.shutdownManagedDaemon()
             }
         }
     }
@@ -344,75 +360,60 @@ final class ShellStore: ObservableObject {
         return liveSignal?.source?.label ?? "No live source"
     }
 
-    /// One-time app startup: hotkeys, polling, daemon supervision, system tap,
+    /// One-time app startup: hotkeys, polling, daemon supervision,
     /// and the floating listener. Everything converges on one daemon instance.
     func bootstrap() async {
         guard !hasBootstrapped else { return }
         hasBootstrapped = true
         registerHotkeys()
-        startPolling()
         await refresh()
-        if !daemonOnline {
-            await startDaemon()
-        }
-        Task { @MainActor [weak self] in
-            await self?.ensureEngineWarmOnLaunch()
-        }
-        if !nativeSystemAudioActive {
-            await startNativeSystemAudioTap()
-        }
-        await loadPresets()
+        if canStartDaemon { await startDaemon() }
+        startPolling()
         showFloatingListener()
     }
 
     func shutdownManagedDaemon() {
+        listenTask?.cancel()
+        CapturedAudio.cleanPending()
+        micTap.stop()
         supervisor.stop()
     }
 
-    /// The daemon normally prewarms from its lifespan hook. The shell also
-    /// asks once at launch so attaching to an existing cold or previously
-    /// degraded mac-mps daemon recovers without requiring a dashboard click.
-    private func ensureEngineWarmOnLaunch() async {
-        guard !hasRequestedLaunchPrewarm else { return }
-
-        // `uv run --extra moss` may still be syncing on a first launch. Give
-        // the managed daemon a short window to become reachable before the
-        // one launch-time warm request.
-        for _ in 0..<20 {
-            if daemonOnline, let engine = health?.engine {
-                guard engine.profile == "mac-mps" else {
-                    hasRequestedLaunchPrewarm = true
-                    return
-                }
-                let hasResidentModel = !(engine.loadedModels ?? []).isEmpty
-                if engine.state == "warming" || (engine.state == "ready" && hasResidentModel) {
-                    hasRequestedLaunchPrewarm = true
-                    return
-                }
-                hasRequestedLaunchPrewarm = true
-                do {
-                    _ = try await client.warmEngine()
-                    appendDaemonLog("Requested MOSS prewarm at app launch")
-                    await refresh()
-                } catch {
-                    appendDaemonLog("Launch prewarm request failed: \(error.localizedDescription)")
-                }
-                return
-            }
-            try? await Task.sleep(nanoseconds: 500_000_000)
+    func pairOwner(_ owner: OwnerIdentity) async {
+        do {
+            try await client.binding.pair(owner)
             await refresh()
-        }
-        appendDaemonLog("Daemon did not become reachable for launch prewarm")
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func loadSelectedModel() async {
+        guard !loadingModel, !isListenBusy, let selectedModel, selectedModel.canLoad,
+              let audioModel = selectedModel.audio_model else { return }
+        let request = LoadModelRequest(audio_model: audioModel)
+        loadingModel = true
+        currentOperationID = request.operation_id
+        defer { loadingModel = false; currentOperationID = nil; cancelling = false }
+        do {
+            try await client.load(request)
+            floatingError = nil
+            await loadPresets()
+        } catch { floatingError = error.localizedDescription }
     }
 
     func loadPresets() async {
-        guard let manifest = try? await client.akouoSkills() else { return }
-        let visiblePresetIDs = Set(["basic", "field", "signal", "music", "voice", "deep"])
-        let loaded = (manifest.routePresets ?? []).filter {
-            $0.enabledByDefault != false && visiblePresetIDs.contains($0.id)
-        }
-        if !loaded.isEmpty {
+        do {
+            let manifest = try await client.listeningOptions()
+            let loaded = manifest.presets
             presets = loaded
+            models = manifest.localModels
+            modes = manifest.controls.selectable_modes
+            if let previous = selectedModel {
+                // An unavailable explicit selection must stay visible. Do not
+                // silently substitute a different deployment on refresh.
+                if let updated = models.first(where: { $0.id == previous.id && $0.audio_model == previous.audio_model }) {
+                    selectedModel = updated
+                }
+            }
             // Pre-v0.6 preset ids saved in UserDefaults follow the rename instead of
             // resetting to the first preset (mirrors the daemon's LEGACY_PRESET_ALIASES).
             let legacyAliases = ["environment": "field", "speech": "voice"]
@@ -422,6 +423,8 @@ final class ShellStore: ObservableObject {
             if !loaded.contains(where: { $0.id == selectedPreset }) {
                 selectedPreset = loaded.first?.id ?? "basic"
             }
+        } catch {
+            floatingError = "Could not load listening options. " + error.localizedDescription
         }
     }
 
@@ -437,13 +440,21 @@ final class ShellStore: ObservableObject {
     }
 
     func refresh() async {
+        guard !isRefreshing else { return }
         isRefreshing = true
         defer { isRefreshing = false }
         do {
+            let owner = try await client.verifiedOwner()
+            ownerToPair = nil
+            canStartDaemon = false
+            ownerLabel = owner.label
+            let needsOptions = !daemonOnline || presets.isEmpty
             async let healthTask = client.health()
             async let statusTask = client.backgroundStatus()
-            health = try await healthTask
+            let currentHealth = try await healthTask
             let status = try await statusTask
+            health = currentHealth
+            if needsOptions { await loadPresets() }
             applyBackgroundStatus(status)
             nativeSystemAudioTempStatus = try? await client.nativeSystemAudioTempStatus()
             if let sessionId = status.state.activeLiveSessionId, !sessionId.isEmpty {
@@ -456,6 +467,16 @@ final class ShellStore: ObservableObject {
             errorMessage = nil
             await claimPendingCaptureRequestIfAny(status.state.captureRequest)
         } catch {
+            if case OwnerError.pair(let owner) = error { ownerToPair = owner } else { ownerToPair = nil }
+            if error is OwnerError {
+                dashboardReading = nil
+                dashboardError = nil
+            }
+            canStartDaemon = (error as? URLError)?.code == .cannotConnectToHost && daemonBaseURL == "http://127.0.0.1:8765"
+            ownerLabel = nil
+            permitSourceOnce = false
+            disarmPast()
+            if isListening { stopListening() }
             health = nil
             background = nil
             liveSignal = nil
@@ -472,7 +493,9 @@ final class ShellStore: ObservableObject {
     /// this native shell is the only process that can actually hear the
     /// system output, so it claims and performs the capture.
     private func claimPendingCaptureRequestIfAny(_ request: CaptureRequestModel?) async {
-        guard let request, !isListenBusy, !claimedCaptureRequestIds.contains(request.id) else { return }
+        guard let request, !isListenBusy, !loadingModel, !isArming, armedSource == nil,
+              request.direction == "future", ["mic", "system"].contains(request.source ?? "system"),
+              !claimedCaptureRequestIds.contains(request.id) else { return }
         claimedCaptureRequestIds.insert(request.id)
         if claimedCaptureRequestIds.count > 32 {
             claimedCaptureRequestIds.removeAll()
@@ -484,306 +507,318 @@ final class ShellStore: ObservableObject {
             claimedCaptureRequestIds.remove(request.id)
             return
         }
-        let seconds = request.seconds
-        let preset = request.routePreset
-        let direction = request.direction
-        let source = request.source ?? "system"
-        customSkillIDs = request.enabledSkillIDs
-        if let songID = request.songID {
-            musicIDEnabled = songID
-        }
-        Task { @MainActor [weak self] in
-            await self?.listenNow(
-                seconds: seconds,
-                preset: preset,
-                source: source,
-                direction: direction,
-                enabledSkillIDs: request.enabledSkillIDs,
-                musicID: request.songID
-            )
-        }
-    }
-
-    /// The one listen gesture, source-aware and cancellable. Used by the
-    /// floating listener, the global hotkey, and dashboard capture requests.
-    /// System/mic wait for the ring buffer to fill; Stop cancels the wait.
-    func listenNow(
-        seconds: Double? = nil,
-        preset: String? = nil,
-        source: String? = nil,
-        direction: String? = nil,
-        enabledSkillIDs: [String]? = nil,
-        musicID: Bool? = nil
-    ) async {
-        guard !isListenBusy else { return }
-        let captureSeconds = max(0.25, seconds ?? selectedCaptureSeconds)
-        let routePreset = preset ?? selectedPreset
-        let listenSource = source ?? selectedSource
-        let requestedDirection = direction ?? selectedDirection
-        let captureDirection = requestedDirection == "future" ? "future" : "past"
-        let listenSkillIDs = enabledSkillIDs ?? customSkillIDs
-        let useMusicID = (musicID ?? musicIDEnabled) && routePreset == "music"
-        selectedCaptureSeconds = captureSeconds
-        selectedPreset = routePreset
-        selectedSource = listenSource
-        selectedDirection = captureDirection
-        beginListening(captureSeconds: captureSeconds, direction: captureDirection, source: listenSource)
-        listenTask = Task { @MainActor [weak self] in
-            await self?.performListen(
-                seconds: captureSeconds,
-                preset: routePreset,
-                source: listenSource,
-                direction: captureDirection,
-                enabledSkillIDs: listenSkillIDs,
-                musicID: useMusicID
-            )
-        }
-        let task = listenTask
-        await task?.value
-        listenTask = nil
-        if task?.isCancelled == true {
-            finishListeningAsIdle(status: "Stopped")
-            return
-        }
-        if listeningPhase == .result {
-            try? await Task.sleep(nanoseconds: 800_000_000)
-        } else if listeningPhase == .failed {
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
-        }
-        if !isListenBusy {
-            finishListeningAsIdle(status: listeningPhase == .result ? "Result ready" : listeningStatusText)
-        }
-    }
-
-    func stopListening() {
-        guard isListening else { return }
-        listenTask?.cancel()
-        appendDaemonLog("Listening capture stopped by the user")
-        finishListeningAsIdle(status: "Stopped")
-    }
-
-    private func beginListening(captureSeconds: Double, direction: String, source: String) {
-        listeningPhase = .capturing
-        listeningProgress = 0
-        listeningSecondsRemaining = captureSeconds
-        listeningStatusText = "Hearing · \(Int(ceil(captureSeconds)))s"
-        errorMessage = nil
-        appendDaemonLog("Listening started: \(source), \(direction), \(captureSeconds.formatted()) s, preset \(selectedPreset)")
-    }
-
-    private func beginProcessing(source: String) {
-        listeningPhase = .processing
-        listeningProgress = 1
-        listeningSecondsRemaining = nil
-        listeningStatusText = "Operating listening…"
-        appendDaemonLog("Capture complete; operating listening on \(source) with \(selectedPreset)")
-    }
-
-    private func completeListening(_ event: ListeningEventSummary?) {
-        listeningPhase = .result
-        listeningProgress = 1
-        listeningSecondsRemaining = nil
-        listeningStatusText = "Result ready"
-        if let event {
-            appendDaemonLog("Listening result ready: \(event.id)")
-        } else {
-            appendDaemonLog("Listening completed without a result payload")
-        }
-    }
-
-    private func failListening(_ message: String) {
-        listeningPhase = .failed
-        listeningProgress = 0
-        listeningSecondsRemaining = nil
-        listeningStatusText = "Listen failed"
-        errorMessage = message
-        appendDaemonLog("Listening failed: \(message)")
-    }
-
-    private func finishListeningAsIdle(status: String) {
-        listeningPhase = .idle
-        listeningProgress = 0
-        listeningSecondsRemaining = nil
-        listeningStatusText = status
-    }
-
-    private func performListen(
-        seconds: Double,
-        preset: String,
-        source: String,
-        direction: String,
-        enabledSkillIDs: [String]?,
-        musicID: Bool
-    ) async {
-        switch source {
-        case "mic":
-            await listenFromMic(captureSeconds: seconds, preset: preset, direction: direction, enabledSkillIDs: enabledSkillIDs, musicID: musicID)
-        case "file":
-            await listenFromFile(preset: preset, enabledSkillIDs: enabledSkillIDs, musicID: musicID)
-        default:
-            await listenFromSystem(captureSeconds: seconds, preset: preset, direction: direction, enabledSkillIDs: enabledSkillIDs, musicID: musicID)
-        }
-    }
-
-    /// Direction-aware wait before slicing the ring (spec v1.2 capture):
-    /// - past: take what the buffer already heard — wait only a short grace
-    ///   when the tap just opened and holds nothing yet (an ear that just
-    ///   opened has no past).
-    /// - future: the window starts at the trigger — wait the full length,
-    ///   then the last N seconds are exactly [trigger, trigger + N].
-    private func waitForDirection(_ direction: String, captureSeconds: Double, buffered: Double) async -> Bool {
-        let target = max(0.25, captureSeconds)
-        let alreadyBuffered = direction == "past" ? min(target, max(0, buffered)) : 0
-        let missing = direction == "future" ? target : max(0, target - alreadyBuffered)
-        if missing <= 0 {
-            listeningProgress = 1
-            listeningSecondsRemaining = 0
-            return !Task.isCancelled
-        }
-        let startedAt = Date()
-        while !Task.isCancelled {
-            let elapsed = Date().timeIntervalSince(startedAt)
-            if elapsed >= missing { break }
-            let captured = min(target, alreadyBuffered + elapsed)
-            listeningProgress = min(1, captured / target)
-            listeningSecondsRemaining = max(0, missing - elapsed)
-            listeningStatusText = "Hearing · \(Int(ceil(max(0, missing - elapsed))))s"
-            do {
-                try await Task.sleep(nanoseconds: 200_000_000)
-            } catch {
-                return false
-            }
-        }
-        guard !Task.isCancelled else { return false }
-        listeningProgress = 1
-        listeningSecondsRemaining = 0
-        return true
-    }
-
-    private func listenFromSystem(captureSeconds: Double, preset: String, direction: String, enabledSkillIDs: [String]?, musicID: Bool) async {
-        if !nativeSystemAudioActive {
-            await startNativeSystemAudioTap()
-            guard nativeSystemAudioActive else {
-                failListening(nativeSystemAudioState.label)
-                return
-            }
-        }
-        guard await waitForDirection(direction, captureSeconds: captureSeconds, buffered: bufferedSeconds()) else { return }
-        beginProcessing(source: "system audio")
-        await analyzeNativeSystemAudio(
-            seconds: captureSeconds,
-            preset: preset,
-            direction: direction,
-            enabledSkillIDs: enabledSkillIDs,
-            musicID: musicID
+        guard let claimed = claim.captureRequest, claimed.id == request.id else { return }
+        let selection = ListeningSelection(
+            audioModel: claimed.audio_model, modelID: claimed.model_id, mode: claimed.listening_mode,
+            question: claimed.focus_question, consent: claimed.consent_granted == true
+        )
+        listenNow(
+            seconds: claimed.seconds, preset: claimed.routePreset, source: claimed.source ?? "system",
+            direction: claimed.direction, enabledSkillIDs: claimed.enabledSkillIDs,
+            musicID: claimed.songID, dashboard: selection, queued: true
         )
     }
 
-    private func listenFromMic(captureSeconds: Double, preset: String, direction: String, enabledSkillIDs: [String]?, musicID: Bool) async {
-        if !micTap.isCapturing {
+    /// The click takes an immutable past slice before any suspension, daemon
+    /// probe, file operation or task scheduling can admit more frames.
+    func listenNow(
+        seconds: Double? = nil, preset: String? = nil, source: String? = nil,
+        direction: String? = nil, enabledSkillIDs: [String]? = nil, musicID: Bool? = nil,
+        dashboard: ListeningSelection? = nil, queued: Bool = false,
+        question: String? = nil, consent: Bool = false
+    ) {
+        guard listenTask == nil else { return }
+        guard !isArming, !loadingModel else {
+            let message = "Wait for the current source or model change to finish."
+            if dashboard == nil { floatingError = message } else { dashboardError = message }
+            return
+        }
+        let length = seconds ?? selectedCaptureSeconds
+        let route = preset ?? selectedPreset
+        let input = source ?? selectedSource
+        let temporal = direction ?? selectedDirection
+        let floating = dashboard == nil
+        let authorized = consent || permitSourceOnce
+        if floating { permitSourceOnce = false }
+        let skills = floating ? customSkillIDs : enabledSkillIDs
+        let songID = route == "music" && (musicID ?? (floating && musicIDEnabled))
+        if floating {
+            floatingEvent = nil
+            floatingRequestedModel = nil
+            floatingError = nil
+        } else {
+            dashboardReading = nil
+            dashboardError = nil
+        }
+        do {
+            guard daemonOnline else { throw DaemonClientError.refused("Connect to Oída in Control Center before listening.") }
+            guard ["system", "mic", "file"].contains(input), ["past", "future"].contains(temporal),
+                  input == "file" || (0.25...AudioWindow.capacitySeconds).contains(length) else {
+                throw DaemonClientError.refused("Select a source and a window of 0.25 to 120 seconds.")
+            }
+            guard presets.contains(where: { $0.id == route }) else {
+                throw DaemonClientError.refused("The selected route is unavailable for private listening.")
+            }
+            let options = try (dashboard ?? ListeningSelection(
+                audioModel: selectedModel?.audio_model,
+                modelID: selectedModel?.audio_model == nil ? selectedModel?.id : nil,
+                mode: selectedMode, question: question, consent: authorized
+            )).validated(for: route, models: models, modes: modes)
+            guard input == "file" || options.consent else {
+                throw DaemonClientError.refused("Confirm permission for this source before starting a capture.")
+            }
+            let past: CapturedAudio?
+            if temporal == "past", input != "file" {
+                guard !queued else { throw DaemonClientError.refused("Queued captures support Next only. Use the floating listener for Past.") }
+                guard armedSource == input else {
+                    throw DaemonClientError.refused("Arm Past in the floating listener first, or choose Next.")
+                }
+                past = try snapshot(input, length)
+            } else {
+                past = nil
+            }
+            let routeInfo = nativeSystemAudioRoute
+            listeningPhase = .capturing
+            listeningProgress = 0
+            listeningSecondsRemaining = length
+            listeningStatusText = input == "file" ? "Choose an audio file" : "Listening…"
+            errorMessage = nil
+            listenTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer {
+                    self.listenTask = nil
+                    self.currentOperationID = nil
+                    self.cancelling = false
+                    self.listeningPhase = .idle
+                }
+                do {
+                    try Task.checkCancellation()
+                    let event: ListeningEventSummary
+                    if input == "file" {
+                        let panel = NSOpenPanel()
+                        panel.title = "Choose audio to listen to"
+                        panel.allowedContentTypes = [.audio, .movie]
+                        NSApp.activate(ignoringOtherApps: true)
+                        guard panel.runModal() == .OK, let url = panel.url else { throw CancellationError() }
+                        try Task.checkCancellation()
+                        self.beginProcessing(options.operationID)
+                        event = try await self.submitFile(
+                            url: url, route: route, selection: options, skills: skills, songID: songID
+                        )
+                    } else {
+                        let slice: CapturedAudio
+                        let sourceRoute: NativeSystemAudioRoutePayload?
+                        if let past {
+                            slice = past
+                            sourceRoute = routeInfo
+                        } else {
+                            (slice, sourceRoute) = try await self.captureNext(input, length)
+                        }
+                        try Task.checkCancellation()
+                        self.beginProcessing(options.operationID)
+                        if input == "mic" {
+                            event = try await slice.withWAV(system: false) { url in
+                                try await self.submitFile(
+                                    url: url, route: route, selection: options, skills: skills, songID: songID,
+                                    micDirection: temporal, duration: slice.duration, privateDelivery: !queued
+                                )
+                            }
+                        } else {
+                            let directory = queued ? oidaAudioDirectory() : FileManager.default.temporaryDirectory
+                            let result = try await slice.withWAV(
+                                system: true, directory: directory,
+                                ownerRetains: { (value: NativeSystemAudioAnalyzeResponse) in
+                                    queued && value.discard_capture == false && value.listeningEvent != nil
+                                }
+                            ) { url in
+                                try await self.client.analyzeNativeSystemAudio(
+                                    path: url.path, durationSeconds: slice.duration, routePreset: route,
+                                    remember: false, sourceRoute: sourceRoute, captureDirection: temporal,
+                                    privateDelivery: !queued,
+                                    captureTrigger: floating ? "floating-listener" : "dashboard",
+                                    enabledSkillIDs: skills, songID: songID, selection: options
+                                )
+                            }
+                            event = try ListeningOutcome.requireEvent(
+                                result.listeningEvent, outcome: result.outcome, route: result.route_outcome
+                            )
+                        }
+                    }
+                    try Task.checkCancellation()
+                    if floating {
+                        self.floatingRequestedModel = options.audioModel?.model_id ?? options.modelID
+                        self.floatingEvent = event
+                    } else if !queued {
+                        self.dashboardReading = event
+                    }
+                    self.listeningPhase = .result
+                    self.listeningStatusText = "Result ready"
+                    self.errorMessage = nil
+                } catch is CancellationError {
+                    self.listeningPhase = .idle
+                    self.listeningStatusText = "Stopped"
+                } catch {
+                    self.failListening(error, floating: floating)
+                }
+                self.listeningProgress = 0
+                self.listeningSecondsRemaining = nil
+            }
+        } catch {
+            failListening(error, floating: floating)
+        }
+    }
+
+    private func submitFile(
+        url: URL, route: String, selection: ListeningSelection, skills: [String]?, songID: Bool,
+        micDirection: String? = nil, duration: Double? = nil, privateDelivery: Bool = true
+    ) async throws -> ListeningEventSummary {
+        let response = try await client.listenEvent(
+            path: url.path, routePreset: route, sourceType: micDirection == nil ? "file" : "live_input",
+            sourceLabel: micDirection == nil ? nil : "Native microphone",
+            privacyMode: privateDelivery ? "incognito" : "session", rawAudioPolicy: "not_stored",
+            captureDirection: micDirection, captureSeconds: duration, captureTrigger: "oida-listener",
+            enabledSkillIDs: skills, songID: songID, selection: selection
+        )
+        return try ListeningOutcome.requireEvent(response.listeningEvent, outcome: response.outcome, route: response.route_outcome)
+    }
+
+    func stopListening() {
+        if isListening {
+            listenTask?.cancel()
+            listeningStatusText = "Stopping…"
+            return
+        }
+        guard let operation = currentOperationID, !cancelling else { return }
+        cancelling = true
+        Task { @MainActor in
             do {
-                try micTap.start()
-                micTapStartedAt = Date()
+                let accepted = try await client.cancel(operation)
+                guard currentOperationID == operation else { return }
+                // The operation owns the temporary WAV until the worker settles.
+                cancelling = accepted
+                listeningStatusText = accepted ? "Stopping…" : "Cancellation unavailable"
             } catch {
-                failListening(error.localizedDescription)
-                return
+                guard currentOperationID == operation else { return }
+                cancelling = false
+                listeningStatusText = "Cancellation failed"
             }
         }
-        guard await waitForDirection(direction, captureSeconds: captureSeconds, buffered: micTap.bufferedSeconds) else { return }
-        beginProcessing(source: "microphone audio")
+    }
+
+    private func beginProcessing(_ operation: String) {
+        currentOperationID = operation
+        listeningPhase = .processing
+        listeningProgress = 1
+        listeningSecondsRemaining = nil
+        listeningStatusText = "Listening…"
+    }
+
+    private func failListening(_ error: Error, floating: Bool) {
+        listeningPhase = .idle
+        listeningStatusText = "Listen failed"
+        if floating { floatingError = error.localizedDescription }
+        else { dashboardError = error.localizedDescription }
+    }
+
+    private func snapshot(_ input: String, _ seconds: Double) throws -> CapturedAudio {
+        try input == "mic" ? micTap.snapshot(seconds: seconds) : systemAudioTap.snapshot(seconds: seconds)
+    }
+
+    private func startTap(_ input: String, length: Double?) async throws {
+        if input == "mic" {
+            try micTap.start(nextSeconds: length)
+        } else {
+            await systemAudioTap.start(nextSeconds: length)
+            guard nativeSystemAudioActive else {
+                throw DaemonClientError.refused(nativeSystemAudioState.label)
+            }
+        }
+    }
+
+    private func stopTap(_ input: String) async {
+        if input == "mic" {
+            micTap.stop()
+            micLevel = 0
+        } else {
+            await systemAudioTap.stop()
+            nativeSystemAudioBands = []
+            nativeSystemAudioRMS = 0
+            nativeSystemAudioPeak = 0
+            nativeSystemAudioSampleRate = nil
+            nativeSystemAudioChannelCount = nil
+            nativeSystemAudioUpdatedAt = nil
+            nativeSystemAudioRoute = nil
+        }
+    }
+
+    func armPast() async {
+        guard !isListenBusy, !isArming, armedSource == nil, selectedSource != "file", daemonOnline else { return }
+        let source = selectedSource
+        isArming = true
+        defer { isArming = false }
         do {
-            let output = try micTap.writeRecentAudio(seconds: captureSeconds)
-            let response = try await client.listenEvent(
-                path: output.path,
-                routePreset: preset,
-                sourceType: "live_input",
-                sourceLabel: "Native microphone",
-                privacyMode: "ephemeral",
-                rawAudioPolicy: "temp",
-                captureDirection: direction,
-                captureSeconds: captureSeconds,
-                captureTrigger: "floating-listener",
-                enabledSkillIDs: enabledSkillIDs,
-                songID: musicID
-            )
-            latestRouteComparison = nil
-            presentFloatingEvent(response.listeningEvent)
-            completeListening(response.listeningEvent)
-            resetConversation()
-            applyBackgroundStatus(response.background)
-            errorMessage = nil
-            await refresh()
-        } catch is CancellationError {
-            return
+            _ = try await client.verifiedOwner()
+            try await startTap(source, length: nil)
+            guard selectedSource == source, selectedDirection == "past", daemonOnline, floatingPanel?.isVisible == true else {
+                await stopTap(source)
+                return
+            }
+            armedSource = source
+            floatingError = nil
         } catch {
-            failListening(error.localizedDescription)
+            floatingError = error.localizedDescription
         }
     }
 
-    private func listenFromFile(preset: String, enabledSkillIDs: [String]?, musicID: Bool) async {
-        let panel = NSOpenPanel()
-        panel.title = "Choose audio to listen to"
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        if #available(macOS 13.0, *) {
-            panel.allowedContentTypes = [.audio, .movie]
+    func disarmPast() {
+        guard let source = armedSource else { return }
+        armedSource = nil
+        isArming = true
+        Task { @MainActor in
+            await stopTap(source)
+            isArming = false
         }
-        NSApp.activate(ignoringOtherApps: true)
-        listeningStatusText = "Choose an audio file"
-        guard panel.runModal() == .OK, let url = panel.url else {
-            finishListeningAsIdle(status: "Cancelled")
-            return
-        }
-        beginProcessing(source: url.lastPathComponent)
+    }
+
+    private func captureNext(_ input: String, _ length: Double) async throws -> (CapturedAudio, NativeSystemAudioRoutePayload?) {
+        guard armedSource == nil else { throw DaemonClientError.refused("Disarm Past before starting a Next capture.") }
+        _ = try await client.verifiedOwner()
+        try Task.checkCancellation()
         do {
-            let response = try await client.listenEvent(
-                path: url.path,
-                routePreset: preset,
-                enabledSkillIDs: enabledSkillIDs,
-                songID: musicID
-            )
-            latestRouteComparison = nil
-            presentFloatingEvent(response.listeningEvent)
-            completeListening(response.listeningEvent)
-            resetConversation()
-            applyBackgroundStatus(response.background)
-            errorMessage = nil
-            await refresh()
-        } catch is CancellationError {
-            return
+            try await startTap(input, length: length)
+            let deadline = ContinuousClock.now.advanced(by: .seconds(length + 5))
+            while true {
+                try Task.checkCancellation()
+                let progress = input == "mic" ? micTap.progress : systemAudioTap.progress
+                if progress.complete { break }
+                guard ContinuousClock.now < deadline else {
+                    throw DaemonClientError.refused("The input did not deliver enough audio. Check your source and try again.")
+                }
+                listeningProgress = progress.duration / length
+                listeningSecondsRemaining = length - progress.duration
+                listeningStatusText = "Listening · \(Int(ceil(length - progress.duration)))s"
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            let audio = try snapshot(input, length)
+            let route = nativeSystemAudioRoute
+            await stopTap(input)
+            return (audio, route)
         } catch {
-            failListening(error.localizedDescription)
+            await stopTap(input)
+            throw error
         }
-    }
-
-    func stopMicTap() {
-        micTap.stop()
-        micTapStartedAt = nil
-        micLevel = 0
-    }
-
-    private func bufferedSeconds() -> Double {
-        nativeSystemAudioUpdatedAt == nil ? 0 : ringBufferedSecondsEstimate
-    }
-
-    // The tap keeps up to MicTapManager.ringCapacitySeconds; after the first
-    // snapshot we assume the ring is filling in real time from tap start.
-    private var tapStartedAt: Date?
-    private var ringBufferedSecondsEstimate: Double {
-        guard let tapStartedAt else { return 0 }
-        return min(MicTapManager.ringCapacitySeconds, Date().timeIntervalSince(tapStartedAt))
     }
 
     func startDaemon() async {
-        guard !daemonOnline else {
-            appendDaemonLog("Daemon is already reachable at \(daemonBaseURL)")
+        guard canStartDaemon, !daemonOnline else {
+            appendDaemonLog("Cannot start a second daemon at \(daemonBaseURL)")
             return
         }
         guard !isStartingDaemon else { return }
         isStartingDaemon = true
         defer { isStartingDaemon = false }
         do {
-            try supervisor.start()
+            try supervisor.start(enableDAW: enableDAW)
             managedDaemonRunning = true
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             await refresh()
@@ -818,71 +853,6 @@ final class ShellStore: ObservableObject {
         }
         NSWorkspace.shared.open(url)
         appendDaemonLog("Opened Screen & System Audio Recording privacy settings")
-    }
-
-    func startNativeSystemAudioTap() async {
-        await systemAudioTap.start()
-        if nativeSystemAudioState == .capturing, tapStartedAt == nil {
-            tapStartedAt = Date()
-        }
-    }
-
-    func stopNativeSystemAudioTap() async {
-        await systemAudioTap.stop()
-        tapStartedAt = nil
-        nativeSystemAudioBands = []
-        nativeSystemAudioRMS = 0
-        nativeSystemAudioPeak = 0
-        nativeSystemAudioSampleRate = nil
-        nativeSystemAudioChannelCount = nil
-        nativeSystemAudioUpdatedAt = nil
-        nativeSystemAudioRoute = nil
-    }
-
-    func analyzeNativeSystemAudio(
-        remember: Bool = false,
-        seconds: Double? = nil,
-        preset: String? = nil,
-        direction: String? = nil,
-        enabledSkillIDs: [String]? = nil,
-        musicID: Bool? = nil
-    ) async {
-        guard !isAnalyzingNativeSystemAudio else { return }
-        guard nativeSystemAudioActive else {
-            failListening("Start the native system audio tap before analyzing system output.")
-            return
-        }
-        isAnalyzingNativeSystemAudio = true
-        defer { isAnalyzingNativeSystemAudio = false }
-        do {
-            let capture = try systemAudioTap.writeRecentAudio(seconds: seconds ?? defaultCaptureSeconds)
-            latestNativeSystemAudioTempPath = capture.path.path
-            let response = try await client.analyzeNativeSystemAudio(
-                path: capture.path.path,
-                durationSeconds: capture.durationSeconds,
-                routePreset: preset ?? defaultRoutePreset,
-                remember: remember,
-                sourceRoute: capture.sourceRoute,
-                captureDirection: direction ?? selectedDirection,
-                captureTrigger: "oida-listener",
-                enabledSkillIDs: enabledSkillIDs ?? customSkillIDs,
-                songID: (musicID ?? musicIDEnabled) && (preset ?? defaultRoutePreset) == "music"
-            )
-            latestRouteComparison = nil
-            presentFloatingEvent(response.listeningEvent)
-            completeListening(response.listeningEvent)
-            resetConversation()
-            applyBackgroundStatus(response.background)
-            nativeSystemAudioRoute = response.sourceRoute ?? nativeSystemAudioRoute
-            nativeSystemAudioTempStatus = response.retentionStatus ?? response.retentionCleanup?.status ?? nativeSystemAudioTempStatus
-            historyActionMessage = nil
-            errorMessage = nil
-            await refresh()
-        } catch is CancellationError {
-            return
-        } catch {
-            failListening(error.localizedDescription)
-        }
     }
 
     func cleanupNativeSystemAudioTemp() async {
@@ -948,7 +918,7 @@ final class ShellStore: ObservableObject {
                 remember: remember
             )
             latestRouteComparison = nil
-            presentFloatingEvent(response.listeningEvent ?? response.background?.state.latestEvent)
+            latestEvent = response.listeningEvent
             resetConversation()
             applyBackgroundStatus(response.background)
             historyActionMessage = nil
@@ -971,7 +941,7 @@ final class ShellStore: ObservableObject {
         do {
             let response = try await client.rerun(event: event, routePreset: routePreset, remember: remember)
             latestRouteComparison = response.routeComparison
-            presentFloatingEvent(response.listeningEvent)
+            latestEvent = response.listeningEvent
             resetConversation()
             applyBackgroundStatus(response.background)
             historyActionMessage = nil
@@ -983,9 +953,16 @@ final class ShellStore: ObservableObject {
         }
     }
 
-    func openDashboard() {
-        guard let url = URL(string: daemonBaseURL) else {
-            errorMessage = "Invalid daemon URL."
+    var requiresBearer: Bool { client.requiresBearer }
+
+    func listeningDocument(_ edit: ListeningEdit?) async throws -> ListeningDocument {
+        try await client.listeningDocument(edit)
+    }
+
+    func openDashboard(listeningIdentity: Bool = false) {
+        guard daemonOnline, let base = try? client.baseURL,
+              let url = URL(string: listeningIdentity ? "/#settings-listening" : "/", relativeTo: base)?.absoluteURL else {
+            errorMessage = "Connect to Oída before opening the dashboard."
             return
         }
         NSWorkspace.shared.open(url)
@@ -1149,6 +1126,7 @@ final class ShellStore: ObservableObject {
     // MARK: - Floating listener panel
 
     func toggleFloatingListener() {
+        if floatingPanel?.isVisible == true { permitSourceOnce = false; disarmPast() }
         ensureFloatingPanel().toggle()
     }
 
@@ -1164,29 +1142,11 @@ final class ShellStore: ObservableObject {
         guard !title.isEmpty else { return false }
         guard let event = floatingEvent else { return false }
         guard title != event.aggregate?.title else { return true }
-        guard let sessionId = background?.state.activeSession?.id ?? background?.state.activeLiveSessionId,
-              !sessionId.isEmpty else {
-            errorMessage = "No active listening session is available for renaming this result."
-            appendDaemonLog("Listening result rename failed: no active session")
-            return false
-        }
-        do {
-            let response = try await client.renameListeningEvent(
-                sessionId: sessionId,
-                eventId: event.id,
-                title: title
-            )
-            presentFloatingEvent(response.listeningEvent)
-            recentEvents = recentEvents.map { $0.id == event.id ? response.listeningEvent : $0 }
-            pinnedEvents = pinnedEvents.map { $0.id == event.id ? response.listeningEvent : $0 }
-            errorMessage = nil
-            appendDaemonLog("Listening result renamed: \(title)")
-            return true
-        } catch {
-            errorMessage = error.localizedDescription
-            appendDaemonLog("Listening result rename failed: \(error.localizedDescription)")
-            return false
-        }
+        // There is no server-side rename target for a private reading.
+        var renamed = event
+        renamed.aggregate?.title = title
+        floatingEvent = renamed
+        return true
     }
 
     private func ensureFloatingPanel() -> FloatingPanelController {
@@ -1230,7 +1190,7 @@ final class ShellStore: ObservableObject {
         switch GlobalHotkeyManager.shared.register(id: HotkeyID.listen, bindingText: listenHotkey, action: { [weak self] in
             Task { @MainActor in
                 self?.showFloatingListener()
-                await self?.listenNow()
+                self?.listenNow()
             }
         }) {
         case .registered(let display):
@@ -1262,27 +1222,12 @@ final class ShellStore: ObservableObject {
         }
     }
 
-    private func applyBackgroundStatus(_ status: BackgroundStatusResponse?) {
+    func applyBackgroundStatus(_ status: BackgroundStatusResponse?) {
         guard let status else { return }
         let previousEventId = latestEvent?.id
-        let nextEvent = status.state.latestEvent ?? latestEvent
+        let nextEvent = status.state.latestEvent
         background = status
         latestEvent = nextEvent
-        if !hasEstablishedFloatingEventBaseline {
-            // The first status refresh establishes where persisted history
-            // ended before this app session. It deliberately does not present
-            // that historical reading in the floating listener.
-            hasEstablishedFloatingEventBaseline = true
-            floatingEventBaselineId = nextEvent?.id
-        } else if nextEvent?.id != floatingEventBaselineId {
-            // A genuinely new event may arrive from the dashboard, MCP, or a
-            // second Oida surface. Keep cross-surface sync after the blank
-            // launch state without resurrecting the startup history item.
-            floatingEventBaselineId = nextEvent?.id
-            if let nextEvent {
-                floatingEvent = nextEvent
-            }
-        }
         if nextEvent?.id != previousEventId {
             resetConversation()
         }
@@ -1296,14 +1241,6 @@ final class ShellStore: ObservableObject {
         resetConversation()
         pinnedEvents = history.pinnedEvents ?? []
         recentEvents = history.recentEvents ?? []
-    }
-
-    private func presentFloatingEvent(_ event: ListeningEventSummary?) {
-        guard let event else { return }
-        latestEvent = event
-        floatingEvent = event
-        floatingEventBaselineId = event.id
-        hasEstablishedFloatingEventBaseline = true
     }
 
     private func resetConversation() {
