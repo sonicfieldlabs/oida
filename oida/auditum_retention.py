@@ -6,60 +6,48 @@ import re
 from functools import cached_property
 from typing import Any
 
-from akousma.auditum_bridge import _audio_field, _audio_string
+from akousma.auditum_bridge import has_inline_audio_payload, is_inline_audio_entry
 
 
 _LOCATION_WORDS = {
     "location", "place", "gps", "latitude", "longitude", "lat", "lon", "lng",
     "latlon", "latlng", "coordinate", "coordinates", "coords",
 }
-_OTHER_INLINE_AUDIO = re.compile(
-    r"(?:aac|aif|alac|amr|m4b|oga|vorbis|weba|webm|wma|pcm(?:[suf]\d{1,2}(?:le|be)?))"
-    r"(?:base64|b64|bytes|data|samples)"
-)
 
 
-def _retained_field(key: str, item: Any, targets: set[str]) -> None:
+def _location_field(key: str, item: Any) -> bool:
     if item is None or (key == "location_cleared" and item is True):
-        return
+        return False
     # A field can be a qualified extension name, a path or a camelCase key.
     name = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key).casefold()
     words = re.split(r"[^a-z0-9]+", name)
-    if any(word in _LOCATION_WORDS or word.startswith("geo") for word in words):
-        targets.add("location")
-    # Use the same codec/encoding aliases as the exporter, including legacy
-    # archives that kept inline audio without a corresponding media entry.
-    if (
-        any(_audio_field(part) for part in re.split(r"[./:]", key))
-        or _OTHER_INLINE_AUDIO.fullmatch("".join(words))
-        or "".join(words) in {"pcm", "rawpcm", "audiosamples", "pcmsamples"}
-        or (key == "samples" and isinstance(item, list))
-    ):
-        targets.add("raw-audio")
+    return any(word in _LOCATION_WORDS or word.startswith("geo") for word in words)
+
+
+def _has_location_payload(value: Any) -> bool:
+    """Inspect material values, including key/value overlays and detached disclosure paths."""
+    if isinstance(value, list):
+        return any(_has_location_payload(item) for item in value)
+    if not isinstance(value, dict):
+        return False
+    # A redacted profile can still name an omitted disclosure category.
+    if value.get("category") == "location" and value.get("payload"):
+        return True
+    if value.get("value") is not None:
+        fields = [value.get("key"), value.get("namespace")]
+        if isinstance(value.get("path"), list):
+            fields.extend(value["path"])
+        if any(isinstance(key, str) and _location_field(key, value["value"]) for key in fields):
+            return True
+    return any(_location_field(key, item) or _has_location_payload(item) for key, item in value.items())
 
 
 def _retained_fields(value: Any, targets: set[str]) -> None:
-    """Inspect material values, including key/value overlays and detached disclosure paths."""
-    if isinstance(value, list):
-        for item in value:
-            _retained_fields(item, targets)
-    elif isinstance(value, dict):
-        # A redacted profile can still identify the category of an omitted
-        # disclosure. Only a disclosure with a payload retains that content.
-        if value.get("category") == "location" and value.get("payload"):
-            targets.add("location")
-        if value.get("value") is not None:
-            fields = [value.get("key"), value.get("namespace")]
-            if isinstance(value.get("path"), list):
-                fields.extend(value["path"])
-            for key in fields:
-                if isinstance(key, str):
-                    _retained_field(key, value["value"], targets)
-        for key, item in value.items():
-            _retained_field(key, item, targets)
-            _retained_fields(item, targets)
-    elif _audio_string(value):
+    """Use the exporter's detector for all JSON, including detached and legacy fields."""
+    if "raw-audio" not in targets and has_inline_audio_payload(value):
         targets.add("raw-audio")
+    if "location" not in targets and _has_location_payload(value):
+        targets.add("location")
 
 
 class AuditumCandidate:
@@ -110,7 +98,10 @@ class AuditumCandidate:
             if entry["role"] in {"layer", "disclosure"}:
                 continue
             mime = entry["media_type"].partition(";")[0].lower()
-            if entry["role"] == "media" or mime.startswith("audio/") or media_type_for_path(path).startswith("audio/"):
+            if (
+                entry["role"] == "media" or mime.startswith("audio/") or media_type_for_path(path).startswith("audio/")
+                or mime in {"video/webm", "application/ogg"} or path.lower().endswith((".webm", ".weba"))
+            ):
                 targets.add("raw-audio")
             elif path.lower().endswith(".json") or mime == "application/json" or mime.endswith("+json"):
                 try:
@@ -118,8 +109,10 @@ class AuditumCandidate:
                 except AuditumError as exc:
                     raise ValueError("Cannot inspect Auditum JSON for retention") from exc
                 _retained_fields(value, targets)
-            elif re.search(rb"data:audio/", self.container.payloads[path], re.IGNORECASE):
-                # Text and preview entries may contain audio URIs outside JSON.
+            elif "raw-audio" not in targets and is_inline_audio_entry(
+                path, self.container.payloads[path].decode("latin-1"),
+            ):
+                # Preserve ASCII encodings and URIs even in non-UTF-8 attachments.
                 targets.add("raw-audio")
 
         # A key and its value may be in different entries. Check the same

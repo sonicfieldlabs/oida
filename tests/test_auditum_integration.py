@@ -8,11 +8,14 @@ import io
 import json
 import tempfile
 import wave
+from copy import deepcopy
 from pathlib import Path
+from unittest.mock import patch
 
 import akousma
 import auditum
 import pytest
+from akousma import auditum_bridge
 from fastapi.testclient import TestClient
 
 from oida.auditum_retention import _retained_fields
@@ -21,6 +24,20 @@ from oida.record_exchange import AUDITUM_EXCHANGE_CONTRACT, REQUIRED
 from oida.server import create_app
 
 VECTORS_DIR = Path(__file__).resolve().parents[2] / "auditum-record" / "conformance" / "vectors"
+
+# One silent 48 kHz Opus frame in a streaming WebM container.
+_WEBM = base64.b64decode(
+    "GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQRChYECGFOAZwH/////////FUmpZpUq17GDD0"
+    "JATYCETGF2ZldBhExhdmYWVK5r7a4BAAAAAAAAZNeBAXPFiAAAAAAAAAABnIEAIrWcg3VuZIiBAIaG"
+    "QV9PUFVTVqqDYy6gVruEBMS0AIOBAiPjg4QBMS0A4ZGfgQG1iEDncAAAAAAAYmSBEGOik09wdXNIZW"
+    "FkAQE4AYC7AAAAAAAfQ7Z1oeeBAKOHgQAAgPj//qCToYeBABUA+P/+m4EIdaKEALmmCw=="
+)
+_OPUS_OFFSET = _WEBM.index(b"OpusHead")
+_INLINE_CAPTURE = {
+    "webm_base64": base64.b64encode(_WEBM).decode(),
+    "attachment": base64.urlsafe_b64encode(_WEBM).decode(),
+    "packet": base64.b64encode(_WEBM[_OPUS_OFFSET:_OPUS_OFFSET + 19]).decode(),
+}
 
 
 def _make_wav_bytes(frames: int = 800, rate: int = 16000) -> bytes:
@@ -568,6 +585,7 @@ def test_download_and_offer_recheck_recipient_withdrawal(owner, tmp_path):
         capture = {
             "wav_base64": base64.b64encode(_make_wav_bytes(384)).decode(),
             "audio_base64": base64.b64encode(_make_wav_bytes(512)).decode(),
+            **_INLINE_CAPTURE,
         }
         record["extensions"]["capture"] = capture
         rid = store.put(record)
@@ -594,7 +612,7 @@ def test_download_and_offer_recheck_recipient_withdrawal(owner, tmp_path):
             contents = container.manifest_raw + b"".join(container.payloads.values())
             for key, encoded in capture.items():
                 assert key.encode() not in contents and encoded.encode() not in contents
-                assert base64.b64decode(encoded) not in contents
+                assert base64.urlsafe_b64decode(encoded) not in contents
 
     check_metadata()
     for route, options in routes:
@@ -660,6 +678,45 @@ def test_active_covenant_screens_generated_offer_at_both_owners(owner, tmp_path,
         assert not store.list_auditums() and store.get(rid) is None
 
 
+def _legacy_attachment(tmp_path, raw, field):
+    # An independent producer can include inline fields without declaring media.
+    origin = tmp_path / "origin.auditum"
+    origin.write_bytes(raw)
+    bundle = auditum.unpack(origin, tmp_path / "legacy")
+    encoded = _INLINE_CAPTURE.get(field, base64.b64encode(b"private clip").decode())
+    auditum.append_layer(bundle, {
+        "kind": "org.example.capture/attachment",
+        "ext": {"org.example.capture/1": {"extensions": {"capture": {field: encoded}}}},
+    })
+    return auditum.pack(bundle, tmp_path / "legacy.auditum").read_bytes()
+
+
+@pytest.mark.parametrize("field", _INLINE_CAPTURE)
+def test_offer_rechecks_final_projection_for_inline_media(owner, tmp_path, monkeypatch, field):
+    from oida import listening_bundles
+
+    with akousma.AkousmataStore() as store:
+        rid = store.put(_owned_audio(store))
+    export = listening_bundles.export_projection
+
+    def legacy_export(*args, **kwargs):
+        result = export(*args, **kwargs)
+        raw = _legacy_attachment(tmp_path, result["archive_bytes"], field)
+        return {**result, "archive_bytes": raw, "sha256": hashlib.sha256(raw).hexdigest()}
+
+    monkeypatch.setattr(listening_bundles, "export_projection", legacy_export)
+    assert owner.put("/covenant", json=dict(
+        name="retain", text="- do not retain: raw audio", activate=True,
+    )).is_success
+    response = owner.post("/owner/exchange/auditum-offer", json=dict(
+        record_id=rid, recipient_id="research", permission_ref="owner", idempotency_key="handoff",
+        projection="redacted", include_audio=False,
+    ))
+    assert response.status_code == 423 and "raw-audio" in response.text
+    with akousma.AkousmataStore() as store:
+        assert not store.list_auditums()
+
+
 def _receive_candidate(owner, source, rid, raw, mode):
     from akousma.auditum_bridge import auditum_summary_for_index
 
@@ -686,6 +743,7 @@ def _receive_candidate(owner, source, rid, raw, mode):
     ("raw audio", "embedded"),
     ("raw audio", "wav_base64"),
     ("raw audio", "audio_base64"),
+    *(("raw audio", field) for field in _INLINE_CAPTURE),
     ("raw audio", "offloaded"),
     ("location", "location_label"),
     ("location", "canonical"),
@@ -726,19 +784,18 @@ def test_active_covenant_rejects_retained_content_before_admission(owner, tmp_pa
             raw = source.export_record_as_auditum(
                 rid, target_projection="redacted", local_only=False, media_release_audience=recipient,
             )
+        elif case == "offloaded":
+            # Older producers offloaded sample arrays before separating inline
+            # audio. Reproduce that layout only during fixture generation.
+            with patch.object(auditum_bridge, "_split_inline_audio", lambda value: (deepcopy(value), [])):
+                archive = source.export_record_as_auditum(rid, tmp_path / "samples.auditum")
+            assert any(path.startswith("features/") for path in auditum.load_container(archive).payloads)
+            raw = archive.read_bytes()
+            assert auditum_bridge.auditum_to_akousma(raw, verify_legacy_digest=True) == record
         else:
             raw = source.export_record_as_auditum(rid)
-        if case in {"wav_base64", "audio_base64"}:
-            # The current exporter strips inline audio. Append an independent
-            # producer's extension without a media entry or a magic header.
-            origin = tmp_path / "origin.auditum"
-            origin.write_bytes(raw)
-            bundle = auditum.unpack(origin, tmp_path / "legacy")
-            auditum.append_layer(bundle, {
-                "kind": "org.example.capture/attachment",
-                "ext": {"org.example.capture/1": {case: base64.b64encode(b"private clip").decode()}},
-            })
-            raw = auditum.pack(bundle, tmp_path / "legacy.auditum").read_bytes()
+        if case in {"wav_base64", "audio_base64"} or case in _INLINE_CAPTURE:
+            raw = _legacy_attachment(tmp_path, raw, case)
         if mode == "canonical" and case == "embedded":
             with akousma.AkousmataStore() as host:
                 host.approve_auditum_media(hashlib.sha256(raw).hexdigest(), audience="owner_local", local_snapshot=True)
@@ -755,7 +812,7 @@ def test_active_covenant_rejects_retained_content_before_admission(owner, tmp_pa
     ("raw-audio", (
         "wav_base64", "audio_base64", "flacBase64", "mp3_base64", "ogg_base64", "opus_base64",
         "pcm_base64", "raw_audio", "audio_bytes", "audio_data", "pcm", "capture.aiff-b64", "m4aBytes",
-        "aac_base64", "pcm_s16le_bytes", "webmBase64",
+        "aac_base64", "pcm_s16le_bytes", "webmBase64", "webm_base64", "weba_payload",
     )),
     ("location", (
         "location_label", "location_precision", "place", "place_name", "geo", "geoHash", "geolocation",
@@ -775,20 +832,30 @@ def test_retention_aliases_in_fields_overlays_and_disclosure_paths(target, field
 
 def test_retention_ignores_empty_markers_and_detects_inline_uris():
     targets = set()
-    _retained_fields({"location_cleared": True, "location_label": None, "category": "location"}, targets)
+    _retained_fields({
+        "location_cleared": True, "location_label": None, "category": "location",
+        "audio_metadata": {"container": "webm", "codec": "opus"},
+        "audio_content_hash": hashlib.sha256(_WEBM).hexdigest(),
+        "image": base64.b64encode(b"RIFF0123WEBP" + bytes(32)).decode(),
+    }, targets)
     assert not targets
     _retained_fields({"text": "clip: DATA:AUDIO/ogg;base64,YXVkaW8="}, targets)
     assert targets == {"raw-audio"}
 
 
-def test_retention_checks_text_extensions_outside_json(owner, tmp_path):
+@pytest.mark.parametrize("payload", [
+    b"clip: DATA:AUDIO/ogg;base64,YXVkaW8=",
+    b"clip: data:video/webm;base64,YXVkaW8=",
+    base64.b64encode(_WEBM),
+    b"data:application/octet-stream;base64," + base64.b64encode(_WEBM),
+])
+def test_retention_checks_text_extensions_outside_json(owner, tmp_path, payload):
     from auditum.jcs import canonicalize_bytes
 
     bundle, manifest, _ = auditum.init_bundle(
         tmp_path / "plain", subject="external", profiles=["org.example.capture/1"],
     )
     path = "extensions/org.example.capture/1/clip.txt"
-    payload = b"clip: DATA:AUDIO/ogg;base64,YXVkaW8="
     (bundle / path).parent.mkdir(parents=True)
     (bundle / path).write_bytes(payload)
     manifest["entries"][path] = {
