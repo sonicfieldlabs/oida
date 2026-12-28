@@ -1,6 +1,9 @@
 *
 !/.gitignore
-!/akousma-0.11.3-py3-none-any.whl
-!/akousmata-0.10.4-py3-none-any.whl
-!/akousma-0.11.4-py3-none-any.whl
-!/akousmata-0.10.8-py3-none-any.whl
+!/NOTICE.md
+!/SHA256SUMS
+!/compatibility.json
+!/akouo_contract-0.13.2-py3-none-any.whl
+!/akousma-0.12.0-py3-none-any.whl
+!/akousmata-0.11.0-py3-none-any.whl
+!/auditum-0.1.0-py3-none-any.whl

@@ -62,6 +62,61 @@ class AkousmataViewTests(unittest.TestCase):
         tags = {t["tag"]: t["count"] for t in self.client.get("/akousmata/tags").json()["tags"]}
         self.assertEqual(tags.get("harbor"), 1)
 
+    def test_rename_uses_rule7_overlay_and_preserves_canonical_digest(self) -> None:
+        store = akousma.AkousmataStore(self.tmp.name)
+        try:
+            canonical_before = store.get(self.parent_id)
+            sha_before = store.record_sha256(self.parent_id)
+        finally:
+            store.close()
+        self.assertIsNotNone(canonical_before)
+        self.assertIsNotNone(sha_before)
+
+        first = self.client.patch(
+            f"/akousmata/records/{self.parent_id}",
+            json={"summary": "harbor at dusk (first rename)"},
+        )
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertTrue(first.json()["renamed"])
+        self.assertIn("overlay_id", first.json())
+        self.assertEqual(first.json()["record"]["summary"], "harbor at dusk (first rename)")
+
+        # Second rename in the same UTC second must win causally via parent_overlay_ids.
+        second = self.client.patch(
+            f"/akousmata/records/{self.parent_id}",
+            json={"summary": "harbor at dusk (final rename)"},
+        )
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertEqual(second.json()["record"]["summary"], "harbor at dusk (final rename)")
+
+        # List, detail, and child parent-ref all surface the effective overlay summary.
+        listed = {
+            r["akousma_id"]: r for r in self.client.get("/akousmata/records").json()["records"]
+        }
+        self.assertEqual(listed[self.parent_id]["summary"], "harbor at dusk (final rename)")
+
+        detail = self.client.get(f"/akousmata/records/{self.parent_id}").json()
+        self.assertEqual(detail["summary"], "harbor at dusk (final rename)")
+        self.assertEqual(detail["record"]["summary"], "harbor at dusk (final rename)")
+        self.assertEqual(detail["overlay_count"], 2)
+        self.assertEqual(len(detail["overlays"]), 2)
+        self.assertEqual(detail["canonical_record_sha256"], sha_before)
+
+        child_detail = self.client.get(f"/akousmata/records/{self.child_id}").json()
+        self.assertEqual(
+            child_detail["parents"][0]["summary"],
+            "harbor at dusk (final rename)",
+        )
+
+        # Canonical stored record and SHA-256 remain byte-for-byte immutable.
+        store = akousma.AkousmataStore(self.tmp.name)
+        try:
+            self.assertEqual(store.record_sha256(self.parent_id), sha_before)
+            self.assertEqual(store.get(self.parent_id), canonical_before)
+            self.assertEqual(store.get(self.parent_id)["summary"], "harbor at dusk")
+        finally:
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,26 +12,34 @@
       "published": false
     },
     {
+      "distribution": "auditum",
+      "version": "0.1.0",
+      "wheel": "vendor/auditum-0.1.0-py3-none-any.whl",
+      "sha256": "d8129a29fe0565a571bd6142521ddcb14c0d61ecbf5aa4ee672f24c42f79977b",
+      "source_repository": "auditum-record",
+      "base_commit": "807ae1771275332544679a624e3d7f0d880eb8c7",
+      "build_state": "Built from committed auditum-record main at base_commit (clean worktree) with SOURCE_DATE_EPOCH=1796947200. Unpublished.",
+      "published": false
+    },
+    {
       "distribution": "akousma",
-      "version": "0.11.4",
-      "wheel": "vendor/akousma-0.11.4-py3-none-any.whl",
-      "sha256": "0075d502a35b164e9b3356888887d588ff72fdc327fc26fa6fefd1d8576f0791",
+      "version": "0.12.0",
+      "wheel": "vendor/akousma-0.12.0-py3-none-any.whl",
+      "sha256": "da3531e8e0a07ff838387b1ce382e41d6c981801ad6139d6c4e53e3a3c01e078",
       "source_repository": "earworm",
-      "base_commit": "c8a448e33bfa71fb223c6dec54f077e9f868aebd",
-      "build_state": "Local source snapshot over base_commit. Hatchling 1.33.0 with SOURCE_DATE_EPOCH=1796947200. Unpublished.",
-      "published": false,
-      "source_inventory_sha256": "d180658e9afb80e9e7f9b78e8fd72d9eb965652d8d2d2d2fab545abd54ea3ded"
+      "base_commit": "335be9e01eed8ad649eb0173091d61285fc496e3",
+      "build_state": "Built from committed earworm feat/auditum-profile at base_commit (clean worktree) with SOURCE_DATE_EPOCH=1796947200. Unpublished.",
+      "published": false
     },
     {
       "distribution": "akousmata",
-      "version": "0.10.8",
-      "wheel": "vendor/akousmata-0.10.8-py3-none-any.whl",
-      "sha256": "1c66afc09535a445df74d627f101fa956eeca3e1ef9dc49b0c34a069d89f9343",
+      "version": "0.11.0",
+      "wheel": "vendor/akousmata-0.11.0-py3-none-any.whl",
+      "sha256": "60e188e6001d9b35e3906e7f4f6a5a3475ee4601de32b4b31215db9d707c7e2f",
       "source_repository": "akousmata",
-      "base_commit": "99263ea03992be27ad603667651d2171e941c69e",
-      "build_state": "Built twice from committed inputs at base_commit with Hatchling 1.33.0 and SOURCE_DATE_EPOCH=1798421843. Byte-identical, unpublished. Inventory is git ls-tree -r -z HEAD -- akousmata_app static README.md pyproject.toml LICENSE.",
-      "published": false,
-      "source_inventory_sha256": "b7fbff8ea383d3b5d503e5498ccd0a67618adbd54a0efe32eacd43c107e04c33"
+      "base_commit": "0baa95cc1dc0bcbc184af7d95c9dbb481b3abc4d",
+      "build_state": "Built twice from committed inputs at base_commit with SOURCE_DATE_EPOCH=1796947200. Byte-identical, unpublished.",
+      "published": false
     }
   ]
 }

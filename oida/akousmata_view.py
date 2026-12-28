@@ -16,6 +16,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+try:
+    from fastapi import Request as FastAPIRequest
+except ModuleNotFoundError:  # pragma: no cover - environment-dependent
+    FastAPIRequest = Any  # type: ignore[misc, assignment]
+
 
 def _akousma():
     try:
@@ -90,15 +95,39 @@ def _resolve_audio(store, record: dict[str, Any]) -> Path | None:
     return None
 
 
+def _effective(store, akousma_id: str, *, base: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    try:
+        from akousmata_app.records import effective_record as _nav_effective
+
+        return _nav_effective(store, akousma_id, base=base)
+    except Exception:
+        pass
+    if hasattr(store, "effective_record"):
+        return store.effective_record(akousma_id)
+    return base if base is not None else store.get(akousma_id)
+
+
+def _sorted_overlays(store, akousma_id: str) -> list[dict[str, Any]]:
+    if not hasattr(store, "list_overlays"):
+        return []
+    overlays = store.list_overlays(akousma_id)
+    try:
+        from akousmata_app.records import _topo_sort_overlays
+
+        return _topo_sort_overlays(overlays)
+    except Exception:
+        return overlays
+
+
 def _ref(store, akousma_id: str) -> dict[str, Any]:
-    record = store.get(akousma_id)
+    record = _effective(store, akousma_id)
     if record is None:
         return {"akousma_id": akousma_id, "summary": "(missing record)", "missing": True}
     return {"akousma_id": akousma_id, "summary": summary_line(record), "missing": False}
 
 
 def build_akousmata_router():
-    from fastapi import APIRouter, Body, HTTPException
+    from fastapi import APIRouter, Body, HTTPException, Query
     from fastapi.responses import FileResponse
 
     akousma = _akousma()
@@ -121,7 +150,12 @@ def build_akousmata_router():
                 found = store.query(originating_app=app, origin=origin, tag=tag, text=text, limit=max(1, min(limit, 500)))
             except TypeError:  # pre-v0.2 store without tag/text filters
                 found = store.query(originating_app=app, origin=origin, limit=max(1, min(limit, 500)))
-            return {"records": [card(r) for r in found]}
+            return {
+                "records": [
+                    card(_effective(store, r["akousma_id"], base=r) or r)
+                    for r in found
+                ]
+            }
         finally:
             store.close()
 
@@ -137,20 +171,30 @@ def build_akousmata_router():
     def detail(akousma_id: str) -> dict[str, Any]:
         store = _store()
         try:
-            record = store.get(akousma_id)
-            if record is None:
+            base = store.get(akousma_id)
+            if base is None:
                 raise HTTPException(status_code=404, detail=f"akousma not found: {akousma_id}")
+            record = _effective(store, akousma_id, base=base) or base
+            overlays = _sorted_overlays(store, akousma_id)
+            canonical_sha256 = (
+                store.record_sha256(akousma_id)
+                if hasattr(store, "record_sha256")
+                else None
+            )
             related = store.related(akousma_id) if hasattr(store, "related") else []
             return {
                 "record": record,
                 "summary": summary_line(record),
+                "overlays": overlays,
+                "overlay_count": len(overlays),
+                "canonical_record_sha256": canonical_sha256,
                 "parents": [_ref(store, pid) for pid in store.parents(akousma_id)],
                 "children": [_ref(store, cid) for cid in store.children(akousma_id)],
                 "related": [
                     {**link, "summary": _ref(store, link.get("akousma_id", ""))["summary"]}
                     for link in related
                 ],
-                "audio_available": _resolve_audio(store, record) is not None,
+                "audio_available": _resolve_audio(store, base) is not None,
             }
         finally:
             store.close()
@@ -164,12 +208,21 @@ def build_akousmata_router():
             raise HTTPException(status_code=400, detail="memory name must be 160 characters or fewer")
         store = _store()
         try:
-            record = store.get(akousma_id)
-            if record is None:
+            base = store.get(akousma_id)
+            if base is None:
                 raise HTTPException(status_code=404, detail=f"akousma not found: {akousma_id}")
-            record["summary"] = summary
-            store.put(record)
-            return {"record": card(record), "renamed": True}
+            overlay = store.append_overlay(
+                akousma_id,
+                kind="summary_rename",
+                payload={"summary": summary},
+                actor="oida:akousmata_view",
+            )
+            effective = _effective(store, akousma_id, base=base) or base
+            return {
+                "record": card(effective),
+                "renamed": True,
+                "overlay_id": overlay["overlay_id"],
+            }
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         finally:
@@ -220,5 +273,148 @@ def build_akousmata_router():
                 return receive(store, base64.b64decode(body["archive_base64"], validate=True), supported_contracts=body["supported_contracts"])
         except (ValueError, KeyError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/auditum/export")
+    def export_auditum_route(body: dict = Body(...)):
+        import base64
+        from akousmata_app.auditum_io import export_auditum
+        from .listening_bundles import export_auditum_passes
+
+        try:
+            with _store() as store:
+                if "selections" in body:
+                    projection = str(body.get("projection") or "redacted")
+                    include_audio = bool(body.get("include_audio", False))
+                    return export_auditum_passes(
+                        store,
+                        body["selections"],
+                        projection=projection,
+                        include_audio=include_audio,
+                        media_release_audience=body.get("media_release_audience"),
+                        media_release_authority=body.get("media_release_authority"),
+                        media_release_basis=body.get("media_release_basis"),
+                        strip_audiences=body.get("strip_audiences"),
+                        authority=body.get("authority"),
+                    )
+                if "akousma_id" not in body or not isinstance(body["akousma_id"], str):
+                    raise ValueError("Expected akousma_id or selections")
+                projection = str(body.get("projection") or "full")
+                include_audio = (
+                    bool(body["include_audio"])
+                    if "include_audio" in body and body["include_audio"] is not None
+                    else (projection == "full")
+                )
+                result = export_auditum(
+                    store,
+                    body["akousma_id"],
+                    projection=projection,
+                    include_audio=include_audio,
+                    media_release_audience=body.get("media_release_audience"),
+                    media_release_authority=body.get("media_release_authority"),
+                    media_release_basis=body.get("media_release_basis"),
+                    strip_audiences=body.get("strip_audiences"),
+                    authority=body.get("authority"),
+                )
+                raw_bytes = result.pop("archive_bytes", b"")
+                result["archive_base64"] = base64.b64encode(raw_bytes).decode("ascii")
+                return result
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/auditum/import")
+    async def import_auditum_route(
+        request: FastAPIRequest,
+        verify_signatures: bool = Query(default=False),
+        import_akousma: bool = Query(default=False),
+    ):
+        import base64
+        import json
+        from akousmata_app.auditum_io import MAX_AUDITUM_IMPORT_BYTES
+        from .listening_bundles import receive_auditum
+
+        content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        raw_body = bytearray()
+        max_wire = (
+            MAX_AUDITUM_IMPORT_BYTES * 4 // 3 + 4096
+            if content_type in ("application/json", "")
+            else MAX_AUDITUM_IMPORT_BYTES
+        )
+        async for chunk in request.stream():
+            raw_body.extend(chunk)
+            if len(raw_body) > max_wire:
+                raise HTTPException(status_code=413, detail="Auditum import payload exceeds size limit")
+
+        try:
+            if content_type in ("application/json", ""):
+                parsed = json.loads(raw_body.decode("utf-8"))
+                if not isinstance(parsed, dict) or not isinstance(parsed.get("archive_base64"), str):
+                    raise ValueError("Expected JSON object carrying archive_base64")
+                unknown = set(parsed) - {"archive_base64", "verify_signatures", "import_akousma"}
+                if unknown:
+                    raise ValueError(f"Unsupported fields: {', '.join(sorted(unknown))}")
+                b64 = parsed["archive_base64"]
+                if len(b64) > MAX_AUDITUM_IMPORT_BYTES * 4 // 3 + 4:
+                    raise HTTPException(status_code=413, detail="Auditum import payload exceeds size limit")
+                payload = base64.b64decode(b64, validate=True)
+                verify_sigs = bool(parsed.get("verify_signatures", verify_signatures))
+                do_import = bool(parsed.get("import_akousma", import_akousma))
+            elif content_type in ("application/vnd.auditum+zip", "application/octet-stream"):
+                payload = bytes(raw_body)
+                verify_sigs = verify_signatures
+                do_import = import_akousma
+            else:
+                raise ValueError(f"Unsupported Content-Type for Auditum import: {content_type}")
+
+            with _store() as store:
+                return receive_auditum(
+                    store,
+                    payload,
+                    verify_signatures=verify_sigs,
+                    import_akousma=do_import,
+                )
+        except HTTPException:
+            raise
+        except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/auditum")
+    def list_auditum_route(
+        profile: str | None = None,
+        projection: str | None = None,
+        is_sfl_akousma: bool | None = None,
+        akousma_id: str | None = None,
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ):
+        from akousmata_app.auditum_io import list_auditums
+
+        try:
+            with _store() as store:
+                return list_auditums(
+                    store,
+                    profile=profile,
+                    projection=projection,
+                    is_sfl_akousma=is_sfl_akousma,
+                    akousma_id=akousma_id,
+                    limit=limit,
+                    offset=offset,
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/auditum/{genesis_id}")
+    def inspect_auditum_route(genesis_id: str):
+        from akousmata_app.auditum_io import inspect_auditum
+
+        try:
+            with _store() as store:
+                found = inspect_auditum(store, genesis_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if found is None:
+            raise HTTPException(status_code=404, detail=f"auditum not found: {genesis_id}")
+        return found
 
     return router
