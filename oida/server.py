@@ -174,7 +174,7 @@ from oida.routes.models import (
 def _auditum_wire_limit(path: str, content_type: str) -> int | None:
     if path in {"/akousmata/auditum/export", "/owner/exchange/auditum-offer"}:
         return 256 * 1024
-    if path not in {"/akousmata/auditum/import", "/owner/exchange/auditum-receive"}:
+    if path not in {"/akousmata/auditum/import", "/library/api/auditum/import", "/owner/exchange/auditum-receive"}:
         return None
     from akousmata_app.auditum_io import MAX_AUDITUM_IMPORT_BYTES
 
@@ -721,6 +721,21 @@ def create_app(
                         "detail": "oida refused a stale or mismatched workspace binding"
                     },
                 )
+        # The mounted navigator has its own request and store checks, but
+        # it cannot see this Oída instance's incognito state or covenant.
+        if request.method == "POST" and request.url.path.rstrip("/") == "/library/api/auditum/import":
+            from .auditum_retention import AuditumCandidate
+
+            content_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+            candidate = AuditumCandidate(
+                await request.body(), json_envelope=content_type in {"", "application/json"},
+            )
+            try:
+                source_preflight("file", None, None, True, auditum_candidate=candidate)
+            except HTTPException as exc:
+                return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+            except (KeyError, ValueError, TypeError):
+                return JSONResponse(status_code=400, content={"detail": "Invalid Auditum upload"})
         # Multipart uploads may spool to disk before a route gets control.
         # Reject unscreened capture and direct model paths at admission.
         if request.method == "POST" and request.url.path.rstrip("/") in {
@@ -1567,7 +1582,9 @@ def create_app(
 
     from oida.source_api import source_router
 
-    def source_preflight(source_type, seconds, preset_id, remember, consent_granted=False):
+    def source_preflight(
+        source_type, seconds, preset_id, remember, consent_granted=False, *, auditum_candidate=None,
+    ):
         if preset_id is not None:
             route_preset("basic" if preset_id in {"auto", "auto-speech"} else preset_id)
         if remember and background.config.incognito:
@@ -1587,6 +1604,10 @@ def create_app(
             raise HTTPException(423, "source acquisition exceeds covenant window")
         if remember and checker.forbids_retention("memory"):
             raise HTTPException(423, "source remembering withheld by active covenant")
+        if remember and auditum_candidate is not None:
+            for target in ("raw-audio", "location"):
+                if checker.forbids_retention(target) and target in auditum_candidate.retained:
+                    raise HTTPException(423, f"Auditum {target} retention withheld by active covenant")
         return checker
 
     def unscreened_audio_preflight(source_type, seconds, preset_id, remember, consent_granted=False):

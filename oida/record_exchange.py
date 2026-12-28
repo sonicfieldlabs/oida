@@ -10,6 +10,7 @@ from akousma.listening_contracts import assert_supported_contracts
 from akousma.record_evolution import next_record_errors
 from akousma.listening_context import listening_context_errors
 from oida.ensemble_runtime import load
+from oida.auditum_retention import AuditumCandidate
 from oida.operation_control import checkpoint
 from oida.owner_journal import canonical
 
@@ -78,15 +79,15 @@ def digest(value):
     return hashlib.sha256(canonical(value).encode()).hexdigest()
 
 
-def _verify_exchange_source(packet: AuditumExchangePacket, raw: bytes) -> None:
+def _verify_exchange_source(packet: AuditumExchangePacket, candidate: AuditumCandidate) -> None:
     """Verify content-bound declarations, without granting trust to the sender."""
     from akousma import auditum_bridge as bridge
 
-    _, container, _ = bridge._open_container_any(raw, verify_signatures=False)
+    container = candidate.container
     manifest = container.manifest
     if manifest["genesis_id"] != packet.genesis_id or manifest["projection"] != packet.projection:
         raise ValueError("Auditum genesis or projection disagrees with exchange packet")
-    layers, disclosures = bridge._extract_layers_and_disclosures(container)
+    layers, disclosures = candidate.layers_and_disclosures
     genesis = layers[packet.genesis_id]
     profile_id = bridge.AUDITUM_AKOUSMA_PROFILE_ID
     profile = genesis.get("ext", {}).get(profile_id)
@@ -360,7 +361,7 @@ def exchange_router(operations, journal, preflight):
                 archive_base64=base64.b64encode(raw_bytes).decode("ascii"),
                 covenant_content_included=False,
             )
-            _verify_exchange_source(packet, raw_bytes)
+            _verify_exchange_source(packet, AuditumCandidate(raw_bytes))
             return packet
         except (ValueError, TypeError, KeyError) as exc:
             raise HTTPException(400, str(exc)) from exc
@@ -387,7 +388,9 @@ def exchange_router(operations, journal, preflight):
                 raise HTTPException(413, "Auditum exchange payload exceeds size limit")
             if hashlib.sha256(raw_bytes).hexdigest() != packet.archive_sha256:
                 raise ValueError("Auditum archive digest mismatch")
-            _verify_exchange_source(packet, raw_bytes)
+            candidate = AuditumCandidate(raw_bytes)
+            preflight("file", None, None, True, auditum_candidate=candidate)
+            _verify_exchange_source(packet, candidate)
         except (ValueError, TypeError, KeyError) as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -456,7 +459,7 @@ def exchange_router(operations, journal, preflight):
                     operation_id,
                     dict(fingerprint=fingerprint, phase="prepared"),
                 )
-                preflight("file", None, None, True)
+                preflight("file", None, None, True, auditum_candidate=candidate)
                 checkpoint(seal=True)
                 journal.save(
                     "auditum_exchange",

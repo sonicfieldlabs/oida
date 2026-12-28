@@ -310,6 +310,7 @@ def build_akousmata_router(preflight):
         import base64
         import json
         from akousmata_app.auditum_io import MAX_AUDITUM_IMPORT_BYTES
+        from .auditum_retention import AuditumCandidate
         from .listening_bundles import receive_auditum
 
         content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
@@ -349,7 +350,7 @@ def build_akousmata_router(preflight):
 
             if len(payload) > MAX_AUDITUM_IMPORT_BYTES:
                 raise HTTPException(status_code=413, detail="Auditum import payload exceeds size limit")
-            preflight("file", None, None, True)
+            preflight("file", None, None, True, auditum_candidate=AuditumCandidate(payload))
             with _store() as store:
                 return receive_auditum(
                     store,

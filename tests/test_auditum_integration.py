@@ -545,3 +545,182 @@ def test_workspace_auth_applies_to_archive_inventory_and_mutations(tmp_path, mon
         "X-Khipu-Generation": ident["generation"], "X-Khipu-Binding": ident["binding"],
     }
     assert client.get("/akousmata/auditum", headers=bound).status_code == 200
+
+
+def _owned_audio(store):
+    wav = _make_wav_bytes()
+    record = akousma.new_akousma(
+        audio={
+            "asset_id": "clip", "uri": store.put_audio(wav, ext="wav"),
+            "content_hash": "sha256:" + hashlib.sha256(wav).hexdigest(),
+        },
+        originating_app="oida",
+    )
+    record["created_at"] = "2020-01-01T00:00:00Z"
+    record["provenance"]["consent_status"] = "owned"
+    return record
+
+
+def test_download_and_offer_recheck_recipient_withdrawal(owner, tmp_path):
+    with akousma.AkousmataStore() as store:
+        rid = store.put(_owned_audio(store))
+    audience = "research"
+    download = "/akousmata/auditum/export"
+    offer = "/owner/exchange/auditum-offer"
+    export_options = dict(
+        akousma_id=rid, projection="redacted", include_audio=True, media_release_audience=audience,
+    )
+    offer_options = dict(
+        record_id=rid, projection="redacted", include_audio=True, recipient_id=audience,
+        permission_ref="owner", idempotency_key="handoff",
+    )
+    for route, options in ((download, export_options), (offer, offer_options)):
+        before = owner.post(route, json=options)
+        assert before.status_code == 200, before.text
+        archive = tmp_path / "release.auditum"
+        archive.write_bytes(base64.b64decode(before.json()["archive_base64"]))
+        manifest = auditum.load_container(archive).manifest
+        assert manifest["media"][0]["status"] == "embedded"
+    bundle = tmp_path / "release"
+    auditum.unpack(archive, bundle)
+    headers = {"Content-Type": "application/vnd.auditum+zip"}
+    assert owner.post("/akousmata/auditum/import", headers=headers, content=archive.read_bytes()).is_success
+    auditum.append_layer(bundle, {
+        "kind": "governance", "subtype": "media_release", "authority": "steward",
+        "media_releases": [{
+            "genesis_id": manifest["genesis_id"], "media_sha256": manifest["media"][0]["sha256"],
+            "audience": audience, "authorized_by": "steward", "basis": "withdrawn", "revoked": True,
+        }],
+    }, created_at="2020-01-02T00:00:00Z")
+    withdrawal = auditum.pack(bundle, tmp_path / "withdrawal.auditum").read_bytes()
+    response = owner.post("/akousmata/auditum/import", headers=headers, content=withdrawal)
+    assert response.status_code == 200, response.text
+    for route, options in ((download, export_options), (offer, offer_options)):
+        denied = owner.post(route, json=options)
+        assert denied.status_code == 400 and "revoked" in denied.text
+    assert owner.post(offer, json={**offer_options, "recipient_id": "another-recipient"}).is_success
+    assert owner.post(download, json={**export_options, "include_audio": False}).is_success
+
+
+def _receive_candidate(owner, source, rid, raw, mode):
+    from akousma.auditum_bridge import auditum_summary_for_index
+
+    encoded = base64.b64encode(raw).decode()
+    if mode == "exchange":
+        summary = auditum_summary_for_index(raw)
+        return owner.post("/owner/exchange/auditum-receive", json=dict(
+            contract=AUDITUM_EXCHANGE_CONTRACT, sender_id="sender", idempotency_key="retained",
+            recipient_id=owner.get("/owner/exchange/capabilities").json()["recipient_id"],
+            permission_ref="transfer", projection=summary["projection"], genesis_id=summary["genesis_id"],
+            source_akousma_id=rid, source_sha256=source.record_sha256(rid),
+            archive_sha256=summary["archive_sha256"], archive_base64=encoded,
+        ))
+    return owner.post("/akousmata/auditum/import", json={
+        "archive_base64": encoded, "import_akousma": mode == "canonical",
+    })
+
+
+@pytest.mark.parametrize("mode", ["archive", "canonical", "exchange"])
+@pytest.mark.parametrize(("rule", "case"), [
+    ("raw audio", "embedded"),
+    ("raw audio", "inline"),
+    ("raw audio", "offloaded"),
+    ("location", "canonical"),
+    ("location", "disclosure"),
+    ("location", "nested"),
+    ("location", "split"),
+    ("location", "overlay"),
+])
+def test_active_covenant_rejects_retained_content_before_admission(owner, tmp_path, mode, rule, case):
+    recipient = owner.get("/owner/exchange/capabilities").json()["recipient_id"]
+    assert owner.put("/covenant", json=dict(
+        name="retention", text=f"- do not retain: {rule}", activate=True,
+    )).is_success
+    with akousma.AkousmataStore(tmp_path / "sender") as source:
+        record = akousma.new_akousma(audio={"asset_id": "clip"}, originating_app="oida")
+        if case == "embedded":
+            record = _owned_audio(source)
+        elif case == "inline":
+            record["extensions"] = {"capture": {"audio_base64": base64.b64encode(_make_wav_bytes()).decode()}}
+        elif case == "offloaded":
+            record["extensions"] = {"capture": {"samples": [0.234] * 7200}}
+        elif case == "split":
+            record["extensions"] = {"capture": {"key": "location", "value": "retained-place"}}
+        elif case == "canonical":
+            record["extensions"] = {"capture": {"gps": {"latitude": 4.5, "longitude": -75.1}}}
+        elif case == "disclosure":
+            record["location"] = {"lat": 4.5, "lon": -75.1, "source": "gps"}
+        elif case == "nested":
+            record["extensions"] = {"capture": [{"location": {"label": "retained-place"}}]}
+        rid = source.put(record)
+        if case == "overlay":
+            source.append_overlay(rid, kind="annotation", payload={
+                "akousmata_curation": {"location_set": {"label": "retained-place"}},
+            })
+            source.append_overlay(rid, kind="annotation", payload={"akousmata_curation": {"location_cleared": True}})
+            assert "location" not in source.effective_record(rid)
+        if mode == "exchange" and case == "embedded":
+            raw = source.export_record_as_auditum(
+                rid, target_projection="redacted", local_only=False, media_release_audience=recipient,
+            )
+        else:
+            raw = source.export_record_as_auditum(rid)
+        if mode == "canonical" and case == "embedded":
+            with akousma.AkousmataStore() as host:
+                host.approve_auditum_media(hashlib.sha256(raw).hexdigest(), audience="owner_local", local_snapshot=True)
+        result = _receive_candidate(owner, source, rid, raw, mode)
+        assert result.status_code == 423, result.text
+        assert rule.replace(" ", "-") in result.text
+    with akousma.AkousmataStore() as host:
+        assert not host.list_auditums() and host.get(rid) is None
+        assert not host.list_overlays(rid) and not list(host.auditum_dir.rglob("*.auditum"))
+        assert not list(host.objects_dir.rglob("*.wav"))
+
+
+@pytest.mark.parametrize("mode", ["archive", "exchange"])
+def test_no_retention_of_absent_audio_or_stripped_location(owner, tmp_path, mode):
+    assert owner.put("/covenant", json=dict(
+        name="retention", text="- do not retain: raw audio, location", activate=True,
+    )).is_success
+    with akousma.AkousmataStore(tmp_path / "sender") as source:
+        record = _owned_audio(source)
+        record["location"] = {"lat": 4.5, "lon": -75.1, "source": "gps"}
+        rid = source.put(record)
+        raw = source.export_record_as_auditum(rid, target_projection="redacted", include_audio=False)
+        response = _receive_candidate(owner, source, rid, raw, mode)
+        assert response.status_code == 200, response.text
+
+
+@pytest.mark.parametrize("encoding", ["binary", "json"])
+def test_mounted_navigator_honors_owner_retention(owner, tmp_path, encoding):
+    # Use a real loopback peer so the navigator's own request boundary also runs.
+    client = TestClient(owner.app, base_url="http://127.0.0.1", client=("127.0.0.1", 53001))
+    url = "/library/api/auditum/import"
+
+    def upload(blob):
+        if encoding == "json":
+            return client.post(url, json={"archive_base64": base64.b64encode(blob).decode()})
+        return client.post(url, content=blob, headers={"Content-Type": "application/vnd.auditum+zip"})
+
+    assert client.put("/covenant", json=dict(
+        name="retain", text="- do not retain: raw audio, location", activate=True,
+    )).is_success
+    for kind, fields in (
+        ("raw-audio", {"media_files": [("m0", _make_wav_bytes(), "wav", "audio/wav")]}),
+        ("location", {"disclosures": [{
+            "schema": "auditum.disclosure/1", "audience": "private",
+            "category": "location", "payload": {"label": "site"},
+        }]}),
+    ):
+        bundle = tmp_path / kind
+        auditum.init_bundle(bundle, subject="external", **fields)
+        archive = auditum.pack(bundle, tmp_path / f"{kind}.auditum")
+        denied = upload(archive.read_bytes())
+        assert denied.status_code == 423 and kind in denied.text
+    with akousma.AkousmataStore() as store:
+        assert not store.list_auditums()
+    auditum.init_bundle(tmp_path / "clean", subject="external")
+    raw = auditum.pack(tmp_path / "clean", tmp_path / "clean.auditum").read_bytes()
+    assert upload(raw).status_code == 200
+    assert client.post("/background/config", json={"updates": {"incognito": True}}).is_success
+    assert upload(raw).status_code == 423
