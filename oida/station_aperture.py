@@ -314,7 +314,7 @@ def persist(record, result):
     extensions["oida.native-policy"] = dict(
         requested=result["requested"],
         memory="record_audio" if policy and result["requested"]["views"] else "record",
-        covenant=record.get("auditum", {}).get("covenant"),
+        covenant=deepcopy(record.get("covenant")),
     )
 
     def resolve(ref):

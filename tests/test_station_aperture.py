@@ -40,6 +40,7 @@ def test_gateway_preserves_model_and_persists_native_evidence(
         record = store.get(result["akousma_id"])
         assert "oida.listen" in record["listening"]
         assert "akouo.agent-native" in record["listening"]
+        assert record["extensions"]["oida.native-policy"]["covenant"] is None
         assert (
             record["extensions"]["oida.spectral"]["record_ref"] == result["akousma_id"]
         )
@@ -48,6 +49,34 @@ def test_gateway_preserves_model_and_persists_native_evidence(
             for v in record["extensions"]["oida.spectral"]["views"]
         )
     assert not list((tmp_path / "runtime" / "source-capture-temp").glob("aperture-*"))
+
+
+@pytest.mark.parametrize("memory", ["record", "record_audio"])
+def test_aperture_policy_preserves_canonical_covenant(client, tmp_path, memory):
+    from akousma import AkousmataStore
+
+    text = "# River\ncovenant: river/2\n\n## commitments\n- Visit the river in spring\n"
+    saved = client.put("/covenant", json=dict(name="river", text=text, activate=True))
+    assert saved.status_code == 200, saved.text
+    body = request(tmp_path, retain_library_audio=memory == "record_audio")
+    if memory == "record_audio":
+        body["aperture"].update(
+            views=["complex_stft"],
+            retention=dict(
+                derivatives_permitted=True,
+                expires_at=time.time() + 60,
+                permission_ref="operator:test",
+            ),
+        )
+    response = client.post("/gateway/listen", json=body)
+    assert response.status_code == 200, response.text
+    with AkousmataStore(tmp_path / "store") as store:
+        record = store.get(response.json()["akousma_id"])
+        policy = record["extensions"]["oida.native-policy"]
+        assert policy["memory"] == memory
+        assert record["covenant"]["id"] == "river/2"
+        assert record["covenant"]["sha256"] == hashlib.sha256(text.encode()).hexdigest()
+        assert policy["covenant"] == record["covenant"]
 
 
 def test_retained_views_have_one_governed_audio_copy(client, tmp_path):

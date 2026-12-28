@@ -140,6 +140,19 @@ class Operations:
             for identifier in list(self.active):
                 self.cancel(identifier)
 
+    def reconcile_commit(self, identifier, verify_and_finish):
+        """Settle an inactive publication only after the owner verifies its durable output."""
+        with self.lock:
+            existing = self.journal.get("operation", identifier)
+            if identifier in self.active or (existing and existing["status"] not in {
+                "interrupted", "committing", "failed", "complete"
+            }):
+                raise HTTPException(409, "Operation cannot be reconciled")
+            result = verify_and_finish()
+            if not existing or existing["status"] != "complete":
+                self.save(identifier, "complete", source_sha256=result["source_sha256"])
+            return result
+
     def run(self, identifier, callback, *, recheck=None, deadline_at=None):
         if identifier is None:
             if deadline_at is None:

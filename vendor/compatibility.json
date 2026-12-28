@@ -12,26 +12,34 @@
       "published": false
     },
     {
+      "distribution": "auditum",
+      "version": "0.2.0",
+      "wheel": "vendor/auditum-0.2.0-py3-none-any.whl",
+      "sha256": "92622f94a75f5d8b639e2a7984240ecb7439c1f20af52548dad3e423754714b0",
+      "source_repository": "auditum-record",
+      "base_commit": "14a2c3bd21be834d5c418ef98de3b68d9fc6ec49",
+      "build_state": "Unpublished offline wheel built from the committed source at base_commit.",
+      "published": false
+    },
+    {
       "distribution": "akousma",
-      "version": "0.11.4",
-      "wheel": "vendor/akousma-0.11.4-py3-none-any.whl",
-      "sha256": "0075d502a35b164e9b3356888887d588ff72fdc327fc26fa6fefd1d8576f0791",
+      "version": "0.12.0",
+      "wheel": "vendor/akousma-0.12.0-py3-none-any.whl",
+      "sha256": "53add4fd0232c6e55b2603f2fda618262ddedc240a2587a23e7e00f61da9fcc3",
       "source_repository": "earworm",
-      "base_commit": "c8a448e33bfa71fb223c6dec54f077e9f868aebd",
-      "build_state": "Local source snapshot over base_commit. Hatchling 1.33.0 with SOURCE_DATE_EPOCH=1796947200. Unpublished.",
-      "published": false,
-      "source_inventory_sha256": "d180658e9afb80e9e7f9b78e8fd72d9eb965652d8d2d2d2fab545abd54ea3ded"
+      "base_commit": "bd8b9d085384427c1bd50edbc045ab121b9cfa56",
+      "build_state": "Unpublished offline wheel built from the committed source at base_commit.",
+      "published": false
     },
     {
       "distribution": "akousmata",
-      "version": "0.10.7",
-      "wheel": "vendor/akousmata-0.10.7-py3-none-any.whl",
-      "sha256": "2dcaf13b6e1e4b739a5e937a01e66a687f0cbce5f1910807cce67f5790dc7fdb",
+      "version": "0.11.0",
+      "wheel": "vendor/akousmata-0.11.0-py3-none-any.whl",
+      "sha256": "fa9b1999ad2e67c0f50c7372bcc398032592e1105bb544fcaf0bcc26a4aa0605",
       "source_repository": "akousmata",
-      "base_commit": "cd70f09d027c5b429114be515a16c427602ff0a5",
-      "build_state": "Local source snapshot over base_commit. Hatchling 1.33.0 with SOURCE_DATE_EPOCH=1796947200. Unpublished.",
-      "published": false,
-      "source_inventory_sha256": "15fee95f3459fd9b93407f96636fce0e3e9a43724d3d505e08e8908cc4814335"
+      "base_commit": "bce75c6c7897d40cb73fa8042b19b543d87e39d7",
+      "build_state": "Unpublished offline wheel built from the committed source at base_commit.",
+      "published": false
     }
   ]
 }

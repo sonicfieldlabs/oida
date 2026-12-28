@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import os
+import posixpath
 import secrets
 import sys
 import threading
@@ -13,6 +14,7 @@ import time
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import unquote
 
 
 try:
@@ -169,6 +171,32 @@ from oida.routes.models import (
     EngineModelBody as EngineModelBody,
     SonicFieldRevealRequest as SonicFieldRevealRequest,
 )
+
+
+def _workspace_bound_read_path(path: str) -> bool:
+    normalized = posixpath.normpath("/" + unquote(path).lstrip("/"))
+    if normalized in {"/owner/changes", "/akousmata/auditum", "/library/api/auditum"}:
+        return True
+    if normalized.startswith(("/owner/changes/", "/akousmata/auditum/", "/library/api/auditum/")):
+        return True
+    return (
+        normalized.startswith("/library/api/constellations/")
+        and normalized.endswith("/auditum-collection")
+    )
+
+
+def _auditum_wire_limit(path: str, content_type: str) -> int | None:
+    if path in {"/akousmata/auditum/export", "/owner/exchange/auditum-offer"}:
+        return 256 * 1024
+    if path not in {"/akousmata/auditum/import", "/library/api/auditum/import", "/owner/exchange/auditum-receive"}:
+        return None
+    from akousmata_app.auditum_io import MAX_AUDITUM_IMPORT_BYTES
+
+    if path == "/owner/exchange/auditum-receive":
+        return MAX_AUDITUM_IMPORT_BYTES * 4 // 3 + 16384
+    if content_type.split(";", 1)[0].strip() in ("application/json", ""):
+        return MAX_AUDITUM_IMPORT_BYTES * 4 // 3 + 4096
+    return MAX_AUDITUM_IMPORT_BYTES
 
 
 def create_app(
@@ -663,6 +691,8 @@ def create_app(
     install_denial_handler(app)
 
     from oida.workspace_compat import (
+        WORKSPACE_HEADER_NAMES,
+        has_workspace_binding_headers,
         workspace_binding_headers,
         workspace_generation as resolve_workspace_generation,
         workspace_id as resolve_workspace_id,
@@ -687,12 +717,14 @@ def create_app(
 
     @app.middleware("http")
     async def _workspace_admission(request: Request, call_next: Any) -> Any:
+        request.scope.pop("oida_workspace_verified", None)
         if (
             workspace_id
             and workspace_generation
             and (
-                request.url.path.startswith("/owner/changes")
+                _workspace_bound_read_path(request.url.path)
                 or request.method.upper() not in {"GET", "HEAD", "OPTIONS"}
+                or has_workspace_binding_headers(request.headers)
             )
         ):
             try:
@@ -707,6 +739,22 @@ def create_app(
                         "detail": "oida refused a stale or mismatched workspace binding"
                     },
                 )
+            request.scope["oida_workspace_verified"] = True
+        # The mounted navigator has its own request and store checks, but
+        # it cannot see this Oída instance's incognito state or covenant.
+        if request.method == "POST" and request.url.path.rstrip("/") == "/library/api/auditum/import":
+            from .auditum_retention import AuditumCandidate
+
+            content_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+            candidate = AuditumCandidate(
+                await request.body(), json_envelope=content_type in {"", "application/json"},
+            )
+            try:
+                source_preflight("file", None, None, True, auditum_candidate=candidate)
+            except HTTPException as exc:
+                return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+            except (KeyError, ValueError, TypeError):
+                return JSONResponse(status_code=400, content={"detail": "Invalid Auditum upload"})
         # Multipart uploads may spool to disk before a route gets control.
         # Reject unscreened capture and direct model paths at admission.
         if request.method == "POST" and request.url.path.rstrip("/") in {
@@ -752,6 +800,7 @@ def create_app(
     # mounted rather than forked, so standalone and embedded use share one app,
     # one store, and one watcher implementation.
     try:
+        from akousmata_app import server as _navigator_server
         from akousmata_app import watcher as _navigator_watcher
         from akousmata_app.server import app as navigator_app
         from akousmata_app.settings import (
@@ -762,7 +811,33 @@ def create_app(
         navigator_watcher = _navigator_watcher
         navigator_load_settings = _navigator_load_settings
         navigator_ensure_human_profile = _navigator_ensure_human_profile
-        app.mount("/library", navigator_app, name="akousmata-navigator")
+
+        _WORKSPACE_HEADER_BYTES = frozenset(name.encode("latin-1") for name in WORKSPACE_HEADER_NAMES)
+
+        async def _mounted_navigator(scope: dict[str, Any], receive: Any, send: Any) -> None:
+            if (
+                scope.get("type") == "http"
+                and scope.get("oida_workspace_verified") is True
+                and workspace_id
+                and workspace_generation
+                and getattr(_navigator_server, "_WORKSPACE_ID", None) == workspace_id
+                and getattr(_navigator_server, "_WORKSPACE_GENERATION", None) == workspace_generation
+                and isinstance(getattr(_navigator_server, "_WORKSPACE_BINDING", None), str)
+            ):
+                filtered = [
+                    (k, v)
+                    for k, v in scope.get("headers", ())
+                    if k.lower() not in _WORKSPACE_HEADER_BYTES
+                ]
+                filtered.extend([
+                    (b"x-khipu-workspace", workspace_id.encode("latin-1")),
+                    (b"x-khipu-generation", workspace_generation.encode("latin-1")),
+                    (b"x-khipu-binding", _navigator_server._WORKSPACE_BINDING.encode("latin-1")),
+                ])
+                scope = {**scope, "headers": filtered}
+            await navigator_app(scope, receive, send)
+
+        app.mount("/library", _mounted_navigator, name="akousmata-navigator")
     except ImportError as exc:
         LOGGER.warning("akousmata navigator is unavailable: %s", exc)
 
@@ -773,14 +848,6 @@ def create_app(
         app.include_router(build_germ_router())
     except ImportError:
         pass  # akousma package not installed; oída still boots without the bridge
-
-    # Shared-store history view (the akousmata library, embedded); optional.
-    try:
-        from .akousmata_view import build_akousmata_router
-
-        app.include_router(build_akousmata_router())
-    except (ImportError, RuntimeError):
-        pass  # akousma package not installed; oída still boots without the view
 
     def human_account_profile(
         listener_id: str | None = None,
@@ -855,6 +922,23 @@ def create_app(
             size = request.headers.get("content-length") or ""
             if not size.isascii() or not size.isdigit() or len(size) > 8 or int(size) > 16_032_768:
                 return JSONResponse(status_code=413, content={"detail": "Expected a bounded listening packet"})
+        limit = _auditum_wire_limit(request.url.path.rstrip("/"), content_type)
+        if limit is not None:
+            # Bound both declared and chunked input before Starlette or the JSON
+            # number checker buffers it. Replay the bounded body via Request's cache.
+            too_large = JSONResponse(status_code=413, content={"detail": "Auditum payload exceeds size limit"})
+            size = request.headers.get("content-length")
+            if size is not None and (
+                not size.isascii() or not size.isdigit() or len(size) > 10 or int(size) > limit
+            ):
+                return too_large
+            bounded = bytearray()
+            async for chunk in request.stream():
+                if len(chunk) > limit - len(bounded):
+                    return too_large
+                bounded.extend(chunk)
+            request._body = bytes(bounded)
+            del bounded
         if "json" in content_type:
             body = await request.body()
             # Python's JSON decoder accepts NaN/Infinity by default, while the
@@ -1544,7 +1628,9 @@ def create_app(
 
     from oida.source_api import source_router
 
-    def source_preflight(source_type, seconds, preset_id, remember, consent_granted=False):
+    def source_preflight(
+        source_type, seconds, preset_id, remember, consent_granted=False, *, auditum_candidate=None,
+    ):
         if preset_id is not None:
             route_preset("basic" if preset_id in {"auto", "auto-speech"} else preset_id)
         if remember and background.config.incognito:
@@ -1564,6 +1650,12 @@ def create_app(
             raise HTTPException(423, "source acquisition exceeds covenant window")
         if remember and checker.forbids_retention("memory"):
             raise HTTPException(423, "source remembering withheld by active covenant")
+        # Outgoing offers can include retained material even when this owner
+        # does not store a new copy. Inspect the final projection in both directions.
+        if auditum_candidate is not None:
+            for target in ("raw-audio", "location"):
+                if checker.forbids_retention(target) and target in auditum_candidate.retained:
+                    raise HTTPException(423, f"Auditum {target} retention withheld by active covenant")
         return checker
 
     def unscreened_audio_preflight(source_type, seconds, preset_id, remember, consent_granted=False):
@@ -1615,6 +1707,14 @@ def create_app(
     app.include_router(
         runtime_router(operations, owner_journal, source_preflight, reasoning)
     )
+    # Shared-store history view (the akousmata library, embedded); optional.
+    try:
+        from .akousmata_view import build_akousmata_router
+
+        app.include_router(build_akousmata_router(source_preflight))
+    except (ImportError, RuntimeError):
+        pass  # akousma package not installed; oída still boots without the view
+
     from oida.record_exchange import exchange_router
 
     app.include_router(exchange_router(operations, owner_journal, source_preflight))
