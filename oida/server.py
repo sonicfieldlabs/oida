@@ -171,6 +171,20 @@ from oida.routes.models import (
 )
 
 
+def _auditum_wire_limit(path: str, content_type: str) -> int | None:
+    if path in {"/akousmata/auditum/export", "/owner/exchange/auditum-offer"}:
+        return 256 * 1024
+    if path not in {"/akousmata/auditum/import", "/owner/exchange/auditum-receive"}:
+        return None
+    from akousmata_app.auditum_io import MAX_AUDITUM_IMPORT_BYTES
+
+    if path == "/owner/exchange/auditum-receive":
+        return MAX_AUDITUM_IMPORT_BYTES * 4 // 3 + 16384
+    if content_type.split(";", 1)[0].strip() in ("application/json", ""):
+        return MAX_AUDITUM_IMPORT_BYTES * 4 // 3 + 4096
+    return MAX_AUDITUM_IMPORT_BYTES
+
+
 def create_app(
     profile: str | None = None, host: str | None = None, port: int | None = None
 ) -> Any:
@@ -691,7 +705,7 @@ def create_app(
             workspace_id
             and workspace_generation
             and (
-                request.url.path.startswith("/owner/changes")
+                request.url.path.startswith(("/owner/changes", "/akousmata/auditum"))
                 or request.method.upper() not in {"GET", "HEAD", "OPTIONS"}
             )
         ):
@@ -774,14 +788,6 @@ def create_app(
     except ImportError:
         pass  # akousma package not installed; oída still boots without the bridge
 
-    # Shared-store history view (the akousmata library, embedded); optional.
-    try:
-        from .akousmata_view import build_akousmata_router
-
-        app.include_router(build_akousmata_router())
-    except (ImportError, RuntimeError):
-        pass  # akousma package not installed; oída still boots without the view
-
     def human_account_profile(
         listener_id: str | None = None,
         display_name: str | None = None,
@@ -855,6 +861,23 @@ def create_app(
             size = request.headers.get("content-length") or ""
             if not size.isascii() or not size.isdigit() or len(size) > 8 or int(size) > 16_032_768:
                 return JSONResponse(status_code=413, content={"detail": "Expected a bounded listening packet"})
+        limit = _auditum_wire_limit(request.url.path.rstrip("/"), content_type)
+        if limit is not None:
+            # Bound both declared and chunked input before Starlette or the JSON
+            # number checker buffers it. Replay the bounded body via Request's cache.
+            too_large = JSONResponse(status_code=413, content={"detail": "Auditum payload exceeds size limit"})
+            size = request.headers.get("content-length")
+            if size is not None and (
+                not size.isascii() or not size.isdigit() or len(size) > 10 or int(size) > limit
+            ):
+                return too_large
+            bounded = bytearray()
+            async for chunk in request.stream():
+                if len(chunk) > limit - len(bounded):
+                    return too_large
+                bounded.extend(chunk)
+            request._body = bytes(bounded)
+            del bounded
         if "json" in content_type:
             body = await request.body()
             # Python's JSON decoder accepts NaN/Infinity by default, while the
@@ -1615,6 +1638,14 @@ def create_app(
     app.include_router(
         runtime_router(operations, owner_journal, source_preflight, reasoning)
     )
+    # Shared-store history view (the akousmata library, embedded); optional.
+    try:
+        from .akousmata_view import build_akousmata_router
+
+        app.include_router(build_akousmata_router(source_preflight))
+    except (ImportError, RuntimeError):
+        pass  # akousma package not installed; oída still boots without the view
+
     from oida.record_exchange import exchange_router
 
     app.include_router(exchange_router(operations, owner_journal, source_preflight))

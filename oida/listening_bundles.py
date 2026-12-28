@@ -47,6 +47,34 @@ def receive(store, data, *, supported_contracts):
     return import_bundle(store, data, supported_contracts=supported_contracts)
 
 
+def export_projection(
+    store, record_id, *, projection, include_audio, media_release_audience=None,
+    media_release_authority=None, media_release_basis=None, strip_audiences=None, authority=None,
+):
+    """All Oída downloads and handoffs cross the local owner boundary."""
+    if not isinstance(include_audio, bool):
+        raise ValueError("include_audio must be a JSON boolean")
+    for value in (media_release_audience, media_release_authority, media_release_basis, authority):
+        if value is not None and (not isinstance(value, str) or not value.strip() or value != value.strip()):
+            raise ValueError("Invalid export audience, authority or basis")
+    if include_audio and not media_release_audience:
+        raise ValueError("Audio export requires an explicit media_release_audience")
+    audience = media_release_audience or "public"
+    if audience == "owner_local" or len(audience) > 256:
+        raise ValueError("Expected a non-local export audience")
+    if strip_audiences is not None and (
+        not isinstance(strip_audiences, list)
+        or not all(isinstance(item, str) and item.strip() for item in strip_audiences)
+    ):
+        raise ValueError("strip_audiences must be a list of audience names")
+    return export_auditum(
+        store, record_id, projection=projection, include_audio=include_audio,
+        local_only=False, media_release_audience=audience,
+        media_release_authority=media_release_authority, media_release_basis=media_release_basis,
+        strip_audiences=sorted({"owner_local", *(strip_audiences or [])}), authority=authority,
+    )
+
+
 def export_auditum_passes(
     store,
     selections,
@@ -63,7 +91,7 @@ def export_auditum_passes(
     ids = _resolve_selected_ids(store, selections)
     archives: list[dict[str, Any]] = []
     for rid in ids:
-        exported = export_auditum(
+        exported = export_projection(
             store,
             rid,
             projection=projection,

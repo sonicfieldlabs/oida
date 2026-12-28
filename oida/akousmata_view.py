@@ -78,45 +78,39 @@ def card(record: dict[str, Any]) -> dict[str, Any]:
 
 
 def _resolve_audio(store, record: dict[str, Any]) -> Path | None:
-    if "oida.spectral" in record.get("extensions", {}):
-        # A retained source may still exist while its grant denies playback.
-        from akousmata_app.records import resolve_audio_path
+    from akousmata_app.auditum_io import resolve_auditum_media
+    from akousmata_app.records import resolve_audio_path
 
-        return resolve_audio_path(store, record, store_only=True)
-    uri = str((record.get("audio") or {}).get("uri") or "")
-    if uri.startswith("akousmata://"):
-        path = store.resolve_uri(uri)
-        return path if path is not None and path.exists() else None
-    if uri.startswith("file://"):
-        path = Path(uri[7:])
-        return path if path.exists() else None
-    if uri and Path(uri).expanduser().exists():
-        return Path(uri).expanduser()
-    return None
+    rid = record["akousma_id"]
+    if store.forgotten(rid) or record.get("provenance", {}).get("consent_status") == "restricted":
+        return None
+    path = resolve_audio_path(store, record, store_only=True, verify=True)
+    if path is None:
+        return None
+    # Forgetting an archive can leave a materialized object behind. Consult
+    # the durable deletion link even when the archive index no longer lists it.
+    if store.conn.execute(
+        """SELECT 1 FROM store_changes AS c JOIN forgetting_receipts AS f
+           ON f.akousma_id = c.genesis_id
+           WHERE c.event = 'forget_archive' AND c.akousma_id = ? LIMIT 1""", (rid,),
+    ).fetchone():
+        return None
+    # Recheck current host grants for imported media even after materialization.
+    for archive in store.list_auditums(akousma_id=rid, is_sfl_akousma=True, limit=-1):
+        media = next((m for m in archive["media"] if m.get("sha256") == path.stem), None)
+        if media is None:
+            return None
+        try:
+            resolve_auditum_media(store, archive["genesis_id"], media["id"])
+        except (KeyError, ValueError, OSError):
+            return None
+    return path
 
 
 def _effective(store, akousma_id: str, *, base: dict[str, Any] | None = None) -> dict[str, Any] | None:
-    try:
-        from akousmata_app.records import effective_record as _nav_effective
+    from akousmata_app.records import effective_record
 
-        return _nav_effective(store, akousma_id, base=base)
-    except Exception:
-        pass
-    if hasattr(store, "effective_record"):
-        return store.effective_record(akousma_id)
-    return base if base is not None else store.get(akousma_id)
-
-
-def _sorted_overlays(store, akousma_id: str) -> list[dict[str, Any]]:
-    if not hasattr(store, "list_overlays"):
-        return []
-    overlays = store.list_overlays(akousma_id)
-    try:
-        from akousmata_app.records import _topo_sort_overlays
-
-        return _topo_sort_overlays(overlays)
-    except Exception:
-        return overlays
+    return effective_record(store, akousma_id, base=base)
 
 
 def _ref(store, akousma_id: str) -> dict[str, Any]:
@@ -126,9 +120,12 @@ def _ref(store, akousma_id: str) -> dict[str, Any]:
     return {"akousma_id": akousma_id, "summary": summary_line(record), "missing": False}
 
 
-def build_akousmata_router():
+def build_akousmata_router(preflight):
     from fastapi import APIRouter, Body, HTTPException, Query
     from fastapi.responses import FileResponse
+
+    from akousmata_app.records import _effective_related, effective_tags
+    from akousmata_app.records import list_records as effective_records
 
     akousma = _akousma()
     router = APIRouter(prefix="/akousmata", tags=["akousmata"])
@@ -143,19 +140,15 @@ def build_akousmata_router():
         tag: str | None = None,
         text: str | None = None,
         limit: int = 100,
+        offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
         store = _store()
         try:
-            try:
-                found = store.query(originating_app=app, origin=origin, tag=tag, text=text, limit=max(1, min(limit, 500)))
-            except TypeError:  # pre-v0.2 store without tag/text filters
-                found = store.query(originating_app=app, origin=origin, limit=max(1, min(limit, 500)))
-            return {
-                "records": [
-                    card(_effective(store, r["akousma_id"], base=r) or r)
-                    for r in found
-                ]
-            }
+            found = effective_records(
+                store, app=app, origin=origin, tag=tag, text=text,
+                limit=max(1, min(limit, 500)), offset=offset,
+            )
+            return {"records": [card(r) for r in found]}
         finally:
             store.close()
 
@@ -163,7 +156,7 @@ def build_akousmata_router():
     def tags() -> dict[str, Any]:
         store = _store()
         try:
-            return {"tags": store.tags() if hasattr(store, "tags") else []}
+            return {"tags": effective_tags(store)}
         finally:
             store.close()
 
@@ -175,13 +168,13 @@ def build_akousmata_router():
             if base is None:
                 raise HTTPException(status_code=404, detail=f"akousma not found: {akousma_id}")
             record = _effective(store, akousma_id, base=base) or base
-            overlays = _sorted_overlays(store, akousma_id)
+            overlays = akousma.topological_overlays(store.list_overlays(akousma_id))
             canonical_sha256 = (
                 store.record_sha256(akousma_id)
                 if hasattr(store, "record_sha256")
                 else None
             )
-            related = store.related(akousma_id) if hasattr(store, "related") else []
+            related = _effective_related(store, akousma_id)
             return {
                 "record": record,
                 "summary": summary_line(record),
@@ -277,44 +270,29 @@ def build_akousmata_router():
     @router.post("/auditum/export")
     def export_auditum_route(body: dict = Body(...)):
         import base64
-        from akousmata_app.auditum_io import export_auditum
-        from .listening_bundles import export_auditum_passes
+        from .listening_bundles import export_auditum_passes, export_projection
 
         try:
+            selectors = set(body) & {"akousma_id", "selections"}
+            if len(selectors) != 1:
+                raise ValueError("Expected either akousma_id or selections")
+            selector = selectors.pop()
+            selected = body.pop(selector)
+            if selector == "akousma_id" and not isinstance(selected, str):
+                raise ValueError("Expected akousma_id string")
+            unknown = set(body) - {
+                "projection", "include_audio", "media_release_audience",
+                "media_release_authority", "media_release_basis", "strip_audiences", "authority",
+            }
+            if unknown:
+                raise ValueError(f"Unsupported fields: {', '.join(sorted(unknown))}")
+            body.setdefault("projection", "redacted")
+            body.setdefault("include_audio", False)
+            preflight("file", None, None, False)
             with _store() as store:
-                if "selections" in body:
-                    projection = str(body.get("projection") or "redacted")
-                    include_audio = bool(body.get("include_audio", False))
-                    return export_auditum_passes(
-                        store,
-                        body["selections"],
-                        projection=projection,
-                        include_audio=include_audio,
-                        media_release_audience=body.get("media_release_audience"),
-                        media_release_authority=body.get("media_release_authority"),
-                        media_release_basis=body.get("media_release_basis"),
-                        strip_audiences=body.get("strip_audiences"),
-                        authority=body.get("authority"),
-                    )
-                if "akousma_id" not in body or not isinstance(body["akousma_id"], str):
-                    raise ValueError("Expected akousma_id or selections")
-                projection = str(body.get("projection") or "full")
-                include_audio = (
-                    bool(body["include_audio"])
-                    if "include_audio" in body and body["include_audio"] is not None
-                    else (projection == "full")
-                )
-                result = export_auditum(
-                    store,
-                    body["akousma_id"],
-                    projection=projection,
-                    include_audio=include_audio,
-                    media_release_audience=body.get("media_release_audience"),
-                    media_release_authority=body.get("media_release_authority"),
-                    media_release_basis=body.get("media_release_basis"),
-                    strip_audiences=body.get("strip_audiences"),
-                    authority=body.get("authority"),
-                )
+                if selector == "selections":
+                    return export_auditum_passes(store, selected, **body)
+                result = export_projection(store, selected, **body)
                 raw_bytes = result.pop("archive_bytes", b"")
                 result["archive_base64"] = base64.b64encode(raw_bytes).decode("ascii")
                 return result
@@ -342,9 +320,9 @@ def build_akousmata_router():
             else MAX_AUDITUM_IMPORT_BYTES
         )
         async for chunk in request.stream():
-            raw_body.extend(chunk)
-            if len(raw_body) > max_wire:
+            if len(raw_body) + len(chunk) > max_wire:
                 raise HTTPException(status_code=413, detail="Auditum import payload exceeds size limit")
+            raw_body.extend(chunk)
 
         try:
             if content_type in ("application/json", ""):
@@ -358,8 +336,10 @@ def build_akousmata_router():
                 if len(b64) > MAX_AUDITUM_IMPORT_BYTES * 4 // 3 + 4:
                     raise HTTPException(status_code=413, detail="Auditum import payload exceeds size limit")
                 payload = base64.b64decode(b64, validate=True)
-                verify_sigs = bool(parsed.get("verify_signatures", verify_signatures))
-                do_import = bool(parsed.get("import_akousma", import_akousma))
+                verify_sigs = parsed.get("verify_signatures", verify_signatures)
+                do_import = parsed.get("import_akousma", import_akousma)
+                if not isinstance(verify_sigs, bool) or not isinstance(do_import, bool):
+                    raise ValueError("verify_signatures and import_akousma must be JSON booleans")
             elif content_type in ("application/vnd.auditum+zip", "application/octet-stream"):
                 payload = bytes(raw_body)
                 verify_sigs = verify_signatures
@@ -367,6 +347,9 @@ def build_akousmata_router():
             else:
                 raise ValueError(f"Unsupported Content-Type for Auditum import: {content_type}")
 
+            if len(payload) > MAX_AUDITUM_IMPORT_BYTES:
+                raise HTTPException(status_code=413, detail="Auditum import payload exceeds size limit")
+            preflight("file", None, None, True)
             with _store() as store:
                 return receive_auditum(
                     store,
@@ -374,8 +357,8 @@ def build_akousmata_router():
                     verify_signatures=verify_sigs,
                     import_akousma=do_import,
                 )
-        except HTTPException:
-            raise
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

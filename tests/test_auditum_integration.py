@@ -39,7 +39,7 @@ def _covenant_dsp_record(store: akousma.AkousmataStore) -> dict:
     # - a >40 KiB DSP similarityVector (offloaded into features/sha256/*.json)
     big_vector = [round((i % 97) / 97.0, 6) for i in range(6000)]
     rec = akousma.new_akousma(
-        audio={"asset_id": "cap_cov_dsp_1"},
+        audio={"asset_id": "cap_cov_dsp_1", "content_hash": "sha256:" + "a" * 64},
         originating_app="oida",
         origin="live-input",
         source_type="recorded",
@@ -60,6 +60,12 @@ def _covenant_dsp_record(store: akousma.AkousmataStore) -> dict:
                 "payload": {
                     "caption": "water over stones",
                     "similarityVector": big_vector,
+                    "nested": [{
+                        "human_akousma_id": "private-human-id",
+                        "location": {"label": "private-nested-location"},
+                        "covenant": {"prose": "private-covenant-body"},
+                        "transcript": "private-withheld-speech",
+                    }],
                     "_private_answers": {"note": "owner-only-secret-response"},
                 },
             }
@@ -127,7 +133,7 @@ def test_disclosure_pruned_auditum_exchange_for_covenant_and_large_dsp(tmp_path,
     raw_archive = base64.b64decode(packet["archive_base64"])
     assert hashlib.sha256(raw_archive).hexdigest() == packet["archive_sha256"]
 
-    # Verify archive structure: valid auditum/1, GPS/_private_answers stripped, DSP offloaded.
+    # Verify archive structure: valid auditum/1, private disclosures and unapproved raw features stripped.
     archive_file = tmp_path / "exchange.auditum"
     archive_file.write_bytes(raw_archive)
     report = auditum.verify(archive_file, verify_signatures=False)
@@ -135,14 +141,17 @@ def test_disclosure_pruned_auditum_exchange_for_covenant_and_large_dsp(tmp_path,
 
     container = auditum.load_container(archive_file)
     assert container.manifest["projection"] == "redacted"
-    assert any(p.startswith("features/sha256/") for p in container.manifest["entries"])
+    assert not any(p.startswith("features/sha256/") for p in container.manifest["entries"])
     # Ensure no sensitive disclosure strings leaked anywhere in manifest or payloads.
     combined_text = container.manifest_raw.decode("utf-8", errors="replace") + "\n".join(
         blob.decode("utf-8", errors="replace")
         for path, blob in container.payloads.items()
         if not path.startswith("features/")
     )
-    for forbidden in ("6.2442", "-75.5812", "private-creek", "owner-only-secret-response"):
+    for forbidden in (
+        "6.2442", "-75.5812", "private-creek", "owner-only-secret-response",
+        "private-human-id", "private-nested-location", "private-covenant-body", "private-withheld-speech",
+    ):
         assert forbidden not in combined_text
 
     # Confirm sender canonical record stayed untouched.
@@ -152,6 +161,11 @@ def test_disclosure_pruned_auditum_exchange_for_covenant_and_large_dsp(tmp_path,
     # Receive on receiver instance, verify idempotency replay and conflict guard.
     monkeypatch.setenv("OIDA_DATA_DIR", str(receiver_runtime))
     monkeypatch.setenv("AKOUSMATA_PATH", str(receiver_store_dir))
+    assert packet["source_sha256"] == sha_before
+    mismatch = receiver.post(
+        "/owner/exchange/auditum-receive", json={**packet, "source_sha256": "0" * 64}
+    )
+    assert mismatch.status_code == 400 and "source digest" in mismatch.text
     recv_resp = receiver.post("/owner/exchange/auditum-receive", json=packet)
     assert recv_resp.status_code == 200, recv_resp.text
     receipt = recv_resp.json()
@@ -175,6 +189,9 @@ def test_disclosure_pruned_auditum_exchange_for_covenant_and_large_dsp(tmp_path,
         assert indexed is not None
         assert indexed["akousma_id"] == source_id
         assert indexed["projection"] == "redacted"
+        r_store.forget_auditum(packet["genesis_id"])
+    assert receiver.post("/owner/exchange/auditum-receive", json=packet).status_code == 409
+    assert receiver.get("/operations/" + receipt["operation_id"]).json()["status"] == "complete"
 
     # Monotonic forgetting on a third receiver refuses resurrection.
     fgt_runtime = tmp_path / "fgt-runtime"
@@ -232,14 +249,19 @@ def test_spectral_retention_blocks_audio_on_auditum_export_and_playback(tmp_path
     # /akousmata/auditum/export with include_audio=True fails closed without grant.
     denied = client.post(
         "/akousmata/auditum/export",
-        json={"akousma_id": rid, "projection": "full", "include_audio": True},
+        json={"akousma_id": rid, "projection": "full", "include_audio": True, "media_release_audience": "public"},
     )
     assert denied.status_code == 400
     assert "Spectral-retained" in denied.text
-    # Metadata-only export without audio succeeds cleanly.
-    ok = client.post(
+    # Cross-boundary full cannot retain or silently strip the private URI.
+    full = client.post(
         "/akousmata/auditum/export",
         json={"akousma_id": rid, "projection": "full", "include_audio": False},
+    )
+    assert full.status_code == 400, full.text
+    ok = client.post(
+        "/akousmata/auditum/export",
+        json={"akousma_id": rid, "projection": "redacted", "include_audio": False},
     )
     assert ok.status_code == 200, ok.text
 
@@ -326,3 +348,200 @@ def test_auditum_passes_helper_and_external_tier0_import_via_oida(tmp_path, monk
         headers={"Content-Type": "application/vnd.auditum+zip"},
     )
     assert bad.status_code == 400
+
+
+@pytest.fixture
+def owner(tmp_path, monkeypatch):
+    monkeypatch.setenv("AKOUSMATA_PATH", str(tmp_path / "store"))
+    monkeypatch.setenv("OIDA_DATA_DIR", str(tmp_path / "runtime"))
+    return TestClient(create_app(profile="stub"), base_url="http://127.0.0.1")
+
+
+def test_downloads_are_nonlocal_and_strict(owner, tmp_path):
+    with akousma.AkousmataStore() as store:
+        rid = _covenant_dsp_record(store)["akousma_id"]
+    path = "/akousmata/auditum/export"
+    for fields in (
+        {"include_audio": "false"}, {"include_audio": 0}, {"include_audio": None},
+        {"strip_audiences": "public"}, {"local_only": True}, {"media_release_audience": "owner_local"},
+        {"projection": "full", "strip_audiences": []}, {"selections": []},
+    ):
+        assert owner.post(path, json={"akousma_id": rid, **fields}).status_code == 400
+    for projection in ("redacted", "absent", "thin"):
+        response = owner.post(path, json={
+            "akousma_id": rid, "projection": projection, "strip_audiences": [],
+        })
+        if projection == "thin" and response.status_code == 400:
+            assert "resolver" in response.text.lower() or "thin" in response.text.lower()
+            continue
+        assert response.status_code == 200, response.text
+        archive = tmp_path / "public.auditum"
+        archive.write_bytes(base64.b64decode(response.json()["archive_base64"]))
+        data = auditum.load_container(archive)
+        all_bytes = data.manifest_raw + b"".join(data.payloads.values())
+        assert b"private-" not in all_bytes and b"owner-only-secret-response" not in all_bytes
+        assert not any(p.startswith("disclosures/") for p in data.payloads)
+
+    for option in ("verify_signatures", "import_akousma"):
+        res = owner.post("/akousmata/auditum/import", json={"archive_base64": "YQ==", option: "false"})
+        assert res.status_code == 400 and "boolean" in res.text
+
+
+def test_bounded_before_json_parsing(owner, monkeypatch):
+    monkeypatch.setattr("oida.server._auditum_wire_limit", lambda path, content_type: 12)
+    for path in ("/akousmata/auditum/import", "/owner/exchange/auditum-receive"):
+        for content in (b'{"x":NaN}    ', iter([b'{"x":', b'NaN}    '])):
+            res = owner.post(path, content=content, headers={"Content-Type": "application/json"})
+            assert res.status_code == 413, res.text
+
+
+@pytest.mark.parametrize("incognito", [True, False])
+def test_direct_import_respects_active_retention(owner, tmp_path, incognito):
+    with akousma.AkousmataStore(tmp_path / "source") as source:
+        rid = source.put(akousma.new_akousma(audio={"asset_id": "one"}, originating_app="oida"))
+        raw = source.export_record_as_auditum(rid)
+    if incognito:
+        assert owner.post("/background/config", json={"updates": {"incognito": True}}).is_success
+    else:
+        assert owner.put(
+            "/covenant", json=dict(name="gate", text="- do not retain: memory", activate=True)
+        ).is_success
+    for admit in (False, True):
+        res = owner.post("/akousmata/auditum/import", json={
+            "archive_base64": base64.b64encode(raw).decode(), "import_akousma": admit,
+        })
+        assert res.status_code == 423, res.text
+    with akousma.AkousmataStore() as store:
+        assert store.get(rid) is None and not store.list_auditums()
+
+
+def test_import_and_search_effective_records_and_relations(owner, tmp_path):
+    local = tmp_path / "recipient.wav"
+    local.write_bytes(_make_wav_bytes())
+    with akousma.AkousmataStore(tmp_path / "source") as source, akousma.AkousmataStore() as target:
+        rid = source.put(akousma.new_akousma(
+            audio={"asset_id": "one", "uri": local.as_uri()}, originating_app="oida", summary="old-summary",
+        ))
+        other = target.put(akousma.new_akousma(audio={"asset_id": "two"}, originating_app="oida"))
+        source.append_overlay(rid, kind="summary_rename", payload={"summary": "folded-name"})
+        source.append_overlay(rid, kind="relation", payload={"relation": akousma.relation("compares_with", other)})
+        raw = source.export_record_as_auditum(rid, include_audio=False)
+        unsafe = target.put(akousma.new_akousma(
+            audio={"asset_id": "three", "uri": str(local)}, originating_app="oida",
+        ))
+    res = owner.post("/akousmata/auditum/import?import_akousma=true", content=raw,
+                     headers={"Content-Type": "application/vnd.auditum+zip"})
+    assert res.status_code == 200, res.text
+    for key in (rid, unsafe):
+        assert owner.get(f"/akousmata/audio/{key}").status_code == 404
+    found = owner.get("/akousmata/records", params={"text": "folded-name", "limit": 1}).json()
+    assert [r["akousma_id"] for r in found["records"]] == [rid]
+    assert not owner.get("/akousmata/records?text=old-summary").json()["records"]
+    for key, direction in ((rid, "outgoing"), (other, "incoming")):
+        assert owner.get(f"/akousmata/records/{key}").json()["related"][0]["direction"] == direction
+
+
+def test_interrupted_exchange_requires_exact_live_archive(owner, tmp_path, monkeypatch):
+    from oida.owner_journal import OwnerJournal
+
+    with akousma.AkousmataStore() as store:
+        rid = _covenant_dsp_record(store)["akousma_id"]
+    monkeypatch.setenv("OIDA_DATA_DIR", str(tmp_path / "receiver-runtime"))
+    receiver = TestClient(create_app(profile="stub"), base_url="http://127.0.0.1", raise_server_exceptions=False)
+    recipient = receiver.get("/owner/exchange/capabilities").json()["recipient_id"]
+    offer = dict(record_id=rid, recipient_id=recipient, idempotency_key="recover", permission_ref="owner")
+    path = "/owner/exchange/auditum-offer"
+    assert owner.post(path, json=dict(offer, media_release_audience="elsewhere")).status_code == 400
+    packet = owner.post(path, json=offer).json()
+    monkeypatch.setenv("AKOUSMATA_PATH", str(tmp_path / "recipient-store"))
+    save = OwnerJournal.save
+
+    def interrupted(self, kind, subject, payload):
+        if kind == "auditum_exchange" and payload["phase"] == "complete":
+            raise OSError("journal unavailable")
+        return save(self, kind, subject, payload)
+
+    path = "/owner/exchange/auditum-receive"
+    with monkeypatch.context() as patch:
+        patch.setattr(OwnerJournal, "save", interrupted)
+        assert receiver.post(path, json=packet).status_code == 500
+    with akousma.AkousmataStore() as store:
+        item = store.get_auditum(packet["genesis_id"])
+        archive = store.root / item["archive_path"]
+        data = archive.read_bytes()
+        archive.write_bytes(b"damaged")
+        assert receiver.post(path, json=packet).status_code == 409
+        archive.write_bytes(data)
+    recovered = receiver.post(path, json=packet)
+    assert recovered.status_code == 200, recovered.text
+    result = recovered.json()
+    assert result["replayed"] and not result["sender_authenticated"] and not result["source_record_recomputed"]
+    assert receiver.get("/operations/" + result["operation_id"]).json()["status"] == "complete"
+
+
+def test_exchange_requires_sfl_profile_even_with_logical_alias(owner, tmp_path):
+    rid = "akm_external"
+    directory = tmp_path / "external"
+    _, manifest, gid = auditum.init_bundle(directory, subject="external", logical_ids=["urn:sfl:akousma:" + rid])
+    archive = tmp_path / "external.auditum"
+    auditum.pack(directory, archive)
+    raw = archive.read_bytes()
+    packet = dict(
+        contract=AUDITUM_EXCHANGE_CONTRACT, sender_id="remote", idempotency_key="tier0",
+        recipient_id=owner.get("/owner/exchange/capabilities").json()["recipient_id"],
+        permission_ref="transfer", projection=manifest["projection"], genesis_id=gid,
+        source_akousma_id=rid, source_sha256="0" * 64, archive_sha256=hashlib.sha256(raw).hexdigest(),
+        archive_base64=base64.b64encode(raw).decode(),
+    )
+    res = owner.post("/owner/exchange/auditum-receive", json=packet)
+    assert res.status_code == 400 and "SFL genesis profile" in res.text
+
+
+def test_materialized_audio_requires_a_current_verified_archive(owner, tmp_path):
+    wav = _make_wav_bytes()
+    with akousma.AkousmataStore(tmp_path / "source") as source:
+        uri = source.put_audio(wav, ext="wav")
+        rec = akousma.new_akousma(audio={"asset_id": "clip", "uri": uri}, originating_app="oida")
+        rec["provenance"]["consent_status"] = "owned"
+        rid = source.put(rec)
+        raw = source.export_record_as_auditum(rid)
+    request = {"archive_base64": base64.b64encode(raw).decode(), "import_akousma": True}
+    assert owner.post("/akousmata/auditum/import", json=request).status_code == 403
+    with akousma.AkousmataStore() as store:
+        assert store.get(rid) is None
+        store.approve_auditum_media(hashlib.sha256(raw).hexdigest(), audience="owner_local", local_snapshot=True)
+    res = owner.post("/akousmata/auditum/import", json=request)
+    assert res.status_code == 200, res.text
+    url = f"/akousmata/audio/{rid}"
+    assert owner.get(url).content == wav
+    with akousma.AkousmataStore() as store:
+        path = store.resolve_uri(uri)
+        path.write_bytes(b"changed")
+        assert owner.get(url).status_code == 404
+        path.write_bytes(wav)
+        assert store.forget_auditum(res.json()["genesis_id"])
+        assert store.get(rid) and path.is_file()
+    assert owner.get(url).status_code == 404
+
+
+def test_workspace_auth_applies_to_archive_inventory_and_mutations(tmp_path, monkeypatch):
+    monkeypatch.setenv("AKOUSMATA_PATH", str(tmp_path / "store"))
+    monkeypatch.setenv("OIDA_DATA_DIR", str(tmp_path / "owner"))
+    monkeypatch.setenv("OIDA_AUTH_TOKEN", "test-owner")
+    monkeypatch.setenv("LISTENINGSTACK_WORKSPACE_ID", "ws_0123456789abcdef01234567")
+    monkeypatch.setenv("LISTENINGSTACK_WORKSPACE_GENERATION", "test-generation")
+    client = TestClient(create_app(profile="stub"), base_url="http://127.0.0.1")
+    auth = {"Authorization": "Bearer test-owner"}
+    for method, path in (
+        ("GET", "/akousmata/auditum"), ("GET", "/akousmata/auditum/item"),
+        ("POST", "/akousmata/auditum/export"), ("POST", "/akousmata/auditum/import"),
+        ("POST", "/owner/exchange/auditum-offer"), ("POST", "/owner/exchange/auditum-receive"),
+    ):
+        assert client.request(method, path).status_code == 401
+        assert client.request(method, path, headers=auth).status_code == 409
+    ident = client.get("/owner/identity", headers=auth).json()
+    bound = {
+        **auth, "X-Khipu-Workspace": ident["workspace_id"],
+        "X-Khipu-Generation": ident["generation"], "X-Khipu-Binding": ident["binding"],
+    }
+    assert client.get("/akousmata/auditum", headers=bound).status_code == 200
