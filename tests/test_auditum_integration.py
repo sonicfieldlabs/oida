@@ -572,6 +572,20 @@ def test_workspace_auth_applies_to_archive_inventory_and_mutations(tmp_path, mon
     }
     stale = {**bound, "X-Khipu-Binding": "0" * 64}
     conflicting = {**bound, "X-Centaur-Workspace": "ws_other"}
+    duplicate_canonical = [
+        ("Authorization", "Bearer test-owner"),
+        ("X-Khipu-Workspace", ident["workspace_id"]),
+        ("X-Khipu-Workspace", "ws_duplicate_conflict"),
+        ("X-Khipu-Generation", ident["generation"]),
+        ("X-Khipu-Binding", ident["binding"]),
+    ]
+    duplicate_legacy = [
+        ("Authorization", "Bearer test-owner"),
+        ("X-Centaur-Workspace", ident["workspace_id"]),
+        ("X-Centaur-Workspace", "ws_duplicate_conflict"),
+        ("X-Centaur-Generation", ident["generation"]),
+        ("X-Centaur-Binding", ident["binding"]),
+    ]
 
     for method, path in (
         ("GET", "/akousmata/auditum"),
@@ -591,6 +605,8 @@ def test_workspace_auth_applies_to_archive_inventory_and_mutations(tmp_path, mon
         assert client.request(method, path, headers=auth).status_code == 409
         assert client.request(method, path, headers=stale).status_code == 409
         assert client.request(method, path, headers=conflicting).status_code == 409
+        assert client.request(method, path, headers=duplicate_canonical).status_code == 409
+        assert client.request(method, path, headers=duplicate_legacy).status_code == 409
 
     assert client.get("/akousmata/auditum", headers=bound).status_code == 200
     assert client.get(f"/akousmata/auditum/{gid}/similar", headers=bound).status_code == 200

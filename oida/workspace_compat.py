@@ -41,17 +41,24 @@ def workspace_generation() -> str | None:
     )
 
 
+def _header_values(headers: Mapping[str, str], name: str) -> list[str]:
+    if hasattr(headers, "getlist"):
+        return list(headers.getlist(name))
+    if hasattr(headers, "get_all"):
+        return list(headers.get_all(name) or [])
+    target = name.lower()
+    return [value for key, value in headers.items() if key.lower() == target]
+
+
 def _compat_header(headers: Mapping[str, str], canonical: str, *legacy: str) -> str | None:
-    current = headers.get(canonical)
-    source = canonical
-    for name in legacy:
-        former = headers.get(name)
-        if former is None:
-            continue
-        if current is None:
-            current, source = former, name
-        elif current != former:
-            raise ValueError(f"{source} conflicts with legacy {name}")
+    current: str | None = None
+    source: str | None = None
+    for name in (canonical, *legacy):
+        for value in _header_values(headers, name):
+            if current is None:
+                current, source = value, name
+            elif current != value:
+                raise ValueError(f"{source} conflicts with {name}")
     return current
 
 
