@@ -552,6 +552,7 @@ def test_workspace_auth_applies_to_archive_inventory_and_mutations(tmp_path, mon
     auth = {"Authorization": "Bearer test-owner"}
     for method, path in (
         ("GET", "/akousmata/auditum"), ("GET", "/akousmata/auditum/item"),
+        ("GET", "/akousmata/auditum/item/similar"),
         ("POST", "/akousmata/auditum/export"), ("POST", "/akousmata/auditum/import"),
         ("POST", "/owner/exchange/auditum-offer"), ("POST", "/owner/exchange/auditum-receive"),
     ):
@@ -924,3 +925,144 @@ def test_mounted_navigator_honors_owner_retention(owner, tmp_path, encoding):
     assert upload(raw).status_code == 200
     assert client.post("/background/config", json={"updates": {"incognito": True}}).is_success
     assert upload(raw).status_code == 423
+
+
+def test_draft2_embeddings_observation_metadata_and_similar_auditum(owner, tmp_path):
+    space_a = {
+        "model": "clap-laion-htsat",
+        "revision": "a" * 40,
+        "preprocessing_sha256": "d" * 64,
+        "dimensions": 4,
+        "pooling": "mean",
+        "metric": "cosine",
+    }
+    space_b = {**space_a, "model": "other-encoder", "revision": "b" * 40}
+
+    with akousma.AkousmataStore() as store:
+        rec_a = akousma.new_akousma(
+            audio={"asset_id": "emb_obs_1", "content_hash": "sha256:" + "b" * 64, "duration_seconds": 4.2},
+            originating_app="oida",
+            origin="live-input",
+            source_type="recorded",
+            summary="wet pavement with distant bell",
+            location={"lat": 6.2442, "lon": -75.5812, "label": "private-plaza", "source": "gps"},
+            listening={
+                "oida.moss": {
+                    "created_at": "2026-12-28T00:00:00Z",
+                    "payload": {
+                        "caption": "bell over wet street",
+                        "listening_mode": "focused",
+                        "orientation_sha256": "c" * 64,
+                        "input_rendition": {
+                            "representation_form": "waveform",
+                            "encoding": "pcm_s16le",
+                            "sample_rate_hz": 16000,
+                            "channels": 1,
+                            "start_ms": 0.0,
+                            "end_ms": 4200.0,
+                        },
+                        "apparatus": {
+                            "provider_id": "local",
+                            "model_id": "moss-v1",
+                            "runtime_backend": "mps",
+                        },
+                        "context_policy": "independent",
+                        "telemetry": {
+                            "status": "complete",
+                            "latency_ms": 42.5,
+                            "input_tokens": 120,
+                            "output_tokens": 35,
+                        },
+                        "human_akousma_id": "private-human-id",
+                        "_private_answers": {"secret": "never-leak-this"},
+                    },
+                }
+            },
+            extensions={"akousmata.app": {"embedding": {"space": space_a, "vector": [0.5, 0.5, 0.5, 0.5]}}},
+        )
+        rec_a["provenance"]["consent_status"] = "owned"
+        rid_a = store.put(rec_a)
+
+        rec_near = akousma.new_akousma(
+            audio={"asset_id": "emb_obs_2"},
+            originating_app="oida",
+            summary="rain bell nearby",
+            extensions={"akousmata.app": {"embedding": {"space": space_a, "vector": [0.49, 0.51, 0.5, 0.5]}}},
+        )
+        rec_near["provenance"]["consent_status"] = "owned"
+        rid_near = store.put(rec_near)
+
+        rec_other_space = akousma.new_akousma(
+            audio={"asset_id": "emb_obs_3"},
+            originating_app="oida",
+            summary="same vector different space",
+            extensions={"akousmata.app": {"embedding": {"space": space_b, "vector": [0.5, 0.5, 0.5, 0.5]}}},
+        )
+        rec_other_space["provenance"]["consent_status"] = "owned"
+        store.put(rec_other_space)
+
+        local_archive = tmp_path / "local.auditum"
+        store.export_record_as_auditum(rid_a, output_path=local_archive)
+
+    # Local snapshot carries standardized float32 embeddings and v1.0-draft2 observation metadata.
+    assert auditum.verify(local_archive).ok
+    extracted = auditum.extract_embeddings(local_archive)
+    assert len(extracted) == 1
+    assert extracted[0].space == space_a
+    assert extracted[0].path.startswith("features/sha256/") and extracted[0].path.endswith(".f32")
+    assert extracted[0].feature_ref["reidentification_risk"] == "medium"
+
+    # Cross-boundary redacted export via Oída preserves observation metadata and embedding ref
+    # descriptor while stripping private fields and unapproved feature blobs fail-closed.
+    exported = owner.post(
+        "/akousmata/auditum/export",
+        json={"akousma_id": rid_a, "projection": "redacted", "include_audio": False},
+    )
+    assert exported.status_code == 200, exported.text
+    redacted_path = tmp_path / "redacted.auditum"
+    redacted_path.write_bytes(base64.b64decode(exported.json()["archive_base64"]))
+    assert auditum.verify(redacted_path).ok
+
+    container = auditum.load_container(redacted_path)
+    assert container.manifest["projection"] == "redacted"
+    assert not any(p.startswith(("disclosures/", "features/")) for p in container.manifest["entries"])
+    obs_layers = [
+        json.loads(container.payloads[p])
+        for p, entry in container.manifest["entries"].items()
+        if entry["role"] == "layer" and json.loads(container.payloads[p]).get("kind") == "observation"
+    ]
+    assert len(obs_layers) == 1
+    obs = obs_layers[0]
+    assert obs["listening_mode"] == "focused"
+    assert obs["orientation_sha256"] == "c" * 64
+    assert obs["input_rendition"]["representation_form"] == "waveform"
+    assert obs["input_rendition"]["sample_rate_hz"] == 16000
+    assert obs["apparatus"]["model_id"] == "moss-v1"
+    assert obs["context_policy"] == "independent"
+    assert obs["telemetry"]["status"] == "complete"
+    emb_refs = [ref for ref in obs.get("feature_refs", []) if ref.get("kind") == "embedding"]
+    assert len(emb_refs) == 1
+    assert emb_refs[0]["dtype"] == "float32"
+    assert emb_refs[0]["embedding_space"] == space_a
+
+    all_bytes = container.manifest_raw + b"".join(container.payloads.values())
+    for secret in (b"private-plaza", b"never-leak-this", b"private-human-id", b"6.2442"):
+        assert secret not in all_bytes
+
+    # Importing the local snapshot enables model-free same-space kinship via /akousmata/auditum/{id}/similar.
+    imported = owner.post(
+        "/akousmata/auditum/import",
+        content=local_archive.read_bytes(),
+        headers={"Content-Type": "application/vnd.auditum+zip"},
+    )
+    assert imported.status_code == 200, imported.text
+    gid = imported.json()["genesis_id"]
+
+    sim = owner.get(f"/akousmata/auditum/{gid}/similar")
+    assert sim.status_code == 200, sim.text
+    matches = sim.json()["similar"]
+    assert [m["akousma_id"] for m in matches] == [rid_near]
+    assert matches[0]["score"] > 0.99
+
+    assert owner.get("/akousmata/auditum/not-a-genesis/similar").status_code == 400
+    assert owner.get(f"/akousmata/auditum/sha256:{'0' * 64}/similar").status_code == 404

@@ -13,11 +13,11 @@
     },
     {
       "distribution": "auditum",
-      "version": "0.1.0",
-      "wheel": "vendor/auditum-0.1.0-py3-none-any.whl",
-      "sha256": "7d5a4271f9d8e8ebc0e4c3f8d7b13b2870c061a59d9dedf6286a79ae56f8a9dc",
+      "version": "0.2.0",
+      "wheel": "vendor/auditum-0.2.0-py3-none-any.whl",
+      "sha256": "a1b2f55488f19b54f0d6d987647ebdccba2af5634b677096db7ff38f62caf240",
       "source_repository": "auditum-record",
-      "base_commit": "eadf723e075d6df62bfa4784611f69b7addff7ce",
+      "base_commit": "70009cb2d526e433e67291ee488556de5163563d",
       "build_state": "Unpublished offline wheel built from the committed source at base_commit.",
       "published": false
     },
@@ -25,9 +25,9 @@
       "distribution": "akousma",
       "version": "0.12.0",
       "wheel": "vendor/akousma-0.12.0-py3-none-any.whl",
-      "sha256": "5140605a5fd96c54581f54c835a8985c1028a88d087b6a97325987db423201a4",
+      "sha256": "36a6840ea18dc2a6edc17f2f4b9609d94e83712e34f079c094cb9b7144f19391",
       "source_repository": "earworm",
-      "base_commit": "c483425d73e5c940dd0501a1ee939e0876e319a2",
+      "base_commit": "85f42c37e165d3a0823de19bd62f6021c29d522a",
       "build_state": "Unpublished offline wheel built from the committed source at base_commit.",
       "published": false
     },
@@ -35,9 +35,9 @@
       "distribution": "akousmata",
       "version": "0.11.0",
       "wheel": "vendor/akousmata-0.11.0-py3-none-any.whl",
-      "sha256": "09a96537c931fe529fc871c5c655c8639134aea6ff178fee2685d649ab5ed87f",
+      "sha256": "2c05d5d881f5c391c9bf3c68dcc6de86117bb6d2c98390cf4d3419a982d54d8e",
       "source_repository": "akousmata",
-      "base_commit": "5a11db401a82b8afd044933b57860f2692c5dbe3",
+      "base_commit": "685190021eddcc904347f630a53b3ae5db13c241",
       "build_state": "Unpublished offline wheel built from the committed source at base_commit.",
       "published": false
     }

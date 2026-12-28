@@ -23,7 +23,7 @@ classifiers = [
 ]
 dependencies = [
   "anyio>=4.14.2,<5",
-  "auditum>=0.1.0",
+  "auditum==0.2.0",
   "akouo-contract>=0.13.2",
   "akousma>=0.12.0",
   "akousmata>=0.11.0",
@@ -55,7 +55,7 @@ cache-keys = [
 
 [tool.uv.sources]
 # Reviewed wheels include packaged resources and cannot be masked by siblings.
-auditum = { path = "vendor/auditum-0.1.0-py3-none-any.whl" }
+auditum = { path = "vendor/auditum-0.2.0-py3-none-any.whl" }
 akousma = { path = "vendor/akousma-0.12.0-py3-none-any.whl" }
 akouo-contract = { path = "vendor/akouo_contract-0.13.2-py3-none-any.whl" }
 akousmata = { path = "vendor/akousmata-0.11.0-py3-none-any.whl" }

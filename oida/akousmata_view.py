@@ -401,4 +401,16 @@ def build_akousmata_router(preflight):
             raise HTTPException(status_code=404, detail=f"auditum not found: {genesis_id}")
         return found
 
+    @router.get("/auditum/{genesis_id}/similar")
+    def similar_auditum_route(genesis_id: str, limit: int = Query(default=10, ge=1, le=50)):
+        from akousmata_app.similar import similar_auditum
+
+        try:
+            with _store() as store:
+                return {"similar": similar_auditum(store, genesis_id, limit=limit)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
     return router
