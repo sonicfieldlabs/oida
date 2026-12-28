@@ -5,7 +5,7 @@ These are unpublished local candidate wheels, built from the canonical owners.
 Auditum Record (`auditum`) is Apache-2.0 (`sonicfieldlabs/auditum-record`); Earworm/akousma is MPL-2.0; Akousmata and AKOÚŌ are MIT. License notices are preserved in the wheel metadata; only the wheels listed in compatibility.json are active dependencies.
 
 Current Auditum Record v1.0-draft2 local wheel baseline:
-- `auditum` 0.2.0 (`auditum-record` commit `70009cb2d526e433e67291ee488556de5163563d`)
-- `akousma` 0.12.0 (`earworm` commit `85f42c37e165d3a0823de19bd62f6021c29d522a`)
-- `akousmata` 0.11.0 (`akousmata` commit `685190021eddcc904347f630a53b3ae5db13c241`)
+- `auditum` 0.2.0 (`auditum-record` commit `14a2c3bd21be834d5c418ef98de3b68d9fc6ec49`)
+- `akousma` 0.12.0 (`earworm` commit `ab47d22f3bd16af6b59fdb8d4b20a587610660ce`)
+- `akousmata` 0.11.0 (`akousmata` commit `63a92578a50c86807bd285c8d85656497c56935b`)
 - `akouo-contract` 0.13.2 (`akouo` commit `836ac98dc63147977a1d3937846a376407e2ce3e`)
