@@ -691,6 +691,8 @@ def create_app(
     install_denial_handler(app)
 
     from oida.workspace_compat import (
+        WORKSPACE_HEADER_NAMES,
+        has_workspace_binding_headers,
         workspace_binding_headers,
         workspace_generation as resolve_workspace_generation,
         workspace_id as resolve_workspace_id,
@@ -722,6 +724,7 @@ def create_app(
             and (
                 _workspace_bound_read_path(request.url.path)
                 or request.method.upper() not in {"GET", "HEAD", "OPTIONS"}
+                or has_workspace_binding_headers(request.headers)
             )
         ):
             try:
@@ -809,11 +812,7 @@ def create_app(
         navigator_load_settings = _navigator_load_settings
         navigator_ensure_human_profile = _navigator_ensure_human_profile
 
-        _WORKSPACE_HEADER_NAMES = frozenset({
-            b"x-khipu-workspace", b"x-khipu-generation", b"x-khipu-binding",
-            b"x-telar-workspace", b"x-telar-generation", b"x-telar-binding",
-            b"x-centaur-workspace", b"x-centaur-generation", b"x-centaur-binding",
-        })
+        _WORKSPACE_HEADER_BYTES = frozenset(name.encode("latin-1") for name in WORKSPACE_HEADER_NAMES)
 
         async def _mounted_navigator(scope: dict[str, Any], receive: Any, send: Any) -> None:
             if (
@@ -828,7 +827,7 @@ def create_app(
                 filtered = [
                     (k, v)
                     for k, v in scope.get("headers", ())
-                    if k.lower() not in _WORKSPACE_HEADER_NAMES
+                    if k.lower() not in _WORKSPACE_HEADER_BYTES
                 ]
                 filtered.extend([
                     (b"x-khipu-workspace", workspace_id.encode("latin-1")),

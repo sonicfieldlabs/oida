@@ -41,6 +41,19 @@ def workspace_generation() -> str | None:
     )
 
 
+WORKSPACE_HEADER_NAMES = frozenset({
+    "x-khipu-workspace",
+    "x-khipu-generation",
+    "x-khipu-binding",
+    "x-telar-workspace",
+    "x-telar-generation",
+    "x-telar-binding",
+    "x-centaur-workspace",
+    "x-centaur-generation",
+    "x-centaur-binding",
+})
+
+
 def _header_values(headers: Mapping[str, str], name: str) -> list[str]:
     if hasattr(headers, "getlist"):
         return list(headers.getlist(name))
@@ -48,6 +61,10 @@ def _header_values(headers: Mapping[str, str], name: str) -> list[str]:
         return list(headers.get_all(name) or [])
     target = name.lower()
     return [value for key, value in headers.items() if key.lower() == target]
+
+
+def has_workspace_binding_headers(headers: Mapping[str, str]) -> bool:
+    return any(key.lower() in WORKSPACE_HEADER_NAMES for key in headers.keys())
 
 
 def _compat_header(headers: Mapping[str, str], canonical: str, *legacy: str) -> str | None:

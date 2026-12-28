@@ -613,6 +613,38 @@ def test_workspace_auth_applies_to_archive_inventory_and_mutations(tmp_path, mon
     assert client.get(f"/library/api/auditum/{gid}/similar", headers=bound).status_code == 200
     assert client.get(f"/library/api/constellations/{cid}/auditum-collection", headers=bound).status_code == 200
 
+    # Any workspace header supplied on mounted library read routes (e.g. constellations, tags)
+    # must validate strictly across all three header families (X-Khipu-*, X-Telar-*, X-Centaur-*).
+    for prefix in ("X-Khipu", "X-Telar", "X-Centaur"):
+        family_valid = [
+            ("Authorization", "Bearer test-owner"),
+            (f"{prefix}-Workspace", ident["workspace_id"]),
+            (f"{prefix}-Generation", ident["generation"]),
+            (f"{prefix}-Binding", ident["binding"]),
+        ]
+        family_dup_ws = [
+            ("Authorization", "Bearer test-owner"),
+            (f"{prefix}-Workspace", ident["workspace_id"]),
+            (f"{prefix}-Workspace", "ws_duplicate_conflict"),
+            (f"{prefix}-Generation", ident["generation"]),
+            (f"{prefix}-Binding", ident["binding"]),
+        ]
+        family_partial = [
+            ("Authorization", "Bearer test-owner"),
+            (f"{prefix}-Workspace", ident["workspace_id"]),
+        ]
+        family_stale = [
+            ("Authorization", "Bearer test-owner"),
+            (f"{prefix}-Workspace", ident["workspace_id"]),
+            (f"{prefix}-Generation", ident["generation"]),
+            (f"{prefix}-Binding", "0" * 64),
+        ]
+        for lib_path in ("/library/api/constellations", "/library/api/tags"):
+            assert client.get(lib_path, headers=family_dup_ws).status_code == 409, (prefix, lib_path)
+            assert client.get(lib_path, headers=family_partial).status_code == 409, (prefix, lib_path)
+            assert client.get(lib_path, headers=family_stale).status_code == 409, (prefix, lib_path)
+            assert client.get(lib_path, headers=family_valid).status_code == 200, (prefix, lib_path)
+
 
 def _owned_audio(store):
     wav = _make_wav_bytes()
@@ -1079,16 +1111,22 @@ def test_draft2_embeddings_observation_metadata_and_similar_auditum(owner, tmp_p
         for p, entry in container.manifest["entries"].items()
         if entry["role"] == "layer" and json.loads(container.payloads[p]).get("kind") == "observation"
     ]
-    assert len(obs_layers) == 1
-    obs = obs_layers[0]
-    assert obs["listening_mode"] == "focused"
+    assert len(obs_layers) == 2
+    moss_layers = [layer for layer in obs_layers if layer.get("listening_mode") == "focused"]
+    assert len(moss_layers) == 1
+    obs = moss_layers[0]
     assert obs["orientation_sha256"] == "c" * 64
     assert obs["input_rendition"]["representation_form"] == "waveform"
     assert obs["input_rendition"]["sample_rate_hz"] == 16000
     assert obs["apparatus"]["model_id"] == "moss-v1"
     assert obs["context_policy"] == "independent"
     assert obs["telemetry"]["status"] == "complete"
-    emb_refs = [ref for ref in obs.get("feature_refs", []) if ref.get("kind") == "embedding"]
+    emb_refs = [
+        ref
+        for layer in obs_layers
+        for ref in layer.get("feature_refs", [])
+        if ref.get("kind") == "embedding"
+    ]
     assert len(emb_refs) == 1
     assert emb_refs[0]["dtype"] == "float32"
     assert emb_refs[0]["embedding_space"] == space_a
