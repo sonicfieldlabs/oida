@@ -1,18 +1,41 @@
-"""Inspect the actual contents of a verified Auditum upload before retaining it."""
+"""Inspect the actual contents of a verified Auditum archive before retention or handoff."""
 
 import base64
 import json
+import re
 from functools import cached_property
 from typing import Any
 
+from akousma.auditum_bridge import _audio_field, _audio_string
 
-_LOCATION_FIELDS = {
-    "location", "location_set", "location_entries", "place", "gps", "geolocation",
-    "latitude", "longitude", "lat", "lon", "lng", "coordinates",
+
+_LOCATION_WORDS = {
+    "location", "place", "gps", "latitude", "longitude", "lat", "lon", "lng",
+    "latlon", "latlng", "coordinate", "coordinates", "coords",
 }
-_AUDIO_FIELDS = {
-    "raw_audio", "audio_bytes", "audio_base64", "audio_samples", "pcm", "pcm_base64", "pcm_bytes",
-}
+_OTHER_INLINE_AUDIO = re.compile(
+    r"(?:aac|aif|alac|amr|m4b|oga|vorbis|weba|webm|wma|pcm(?:[suf]\d{1,2}(?:le|be)?))"
+    r"(?:base64|b64|bytes|data|samples)"
+)
+
+
+def _retained_field(key: str, item: Any, targets: set[str]) -> None:
+    if item is None or (key == "location_cleared" and item is True):
+        return
+    # A field can be a qualified extension name, a path or a camelCase key.
+    name = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key).casefold()
+    words = re.split(r"[^a-z0-9]+", name)
+    if any(word in _LOCATION_WORDS or word.startswith("geo") for word in words):
+        targets.add("location")
+    # Use the same codec/encoding aliases as the exporter, including legacy
+    # archives that kept inline audio without a corresponding media entry.
+    if (
+        any(_audio_field(part) for part in re.split(r"[./:]", key))
+        or _OTHER_INLINE_AUDIO.fullmatch("".join(words))
+        or "".join(words) in {"pcm", "rawpcm", "audiosamples", "pcmsamples"}
+        or (key == "samples" and isinstance(item, list))
+    ):
+        targets.add("raw-audio")
 
 
 def _retained_fields(value: Any, targets: set[str]) -> None:
@@ -25,19 +48,17 @@ def _retained_fields(value: Any, targets: set[str]) -> None:
         # disclosure. Only a disclosure with a payload retains that content.
         if value.get("category") == "location" and value.get("payload"):
             targets.add("location")
-        fields = {key for key, item in value.items() if item is not None}
         if value.get("value") is not None:
-            fields.update(key for key in (value.get("key"), value.get("namespace")) if isinstance(key, str))
+            fields = [value.get("key"), value.get("namespace")]
             if isinstance(value.get("path"), list):
-                fields.update(key for key in value["path"] if isinstance(key, str))
-        names = {key.casefold().replace("-", "_") for key in fields}
-        if names & _LOCATION_FIELDS:
-            targets.add("location")
-        if names & _AUDIO_FIELDS or isinstance(value.get("samples"), list):
-            targets.add("raw-audio")
-        for item in value.values():
+                fields.extend(value["path"])
+            for key in fields:
+                if isinstance(key, str):
+                    _retained_field(key, value["value"], targets)
+        for key, item in value.items():
+            _retained_field(key, item, targets)
             _retained_fields(item, targets)
-    elif isinstance(value, str) and value[:11].lower() == "data:audio/":
+    elif _audio_string(value):
         targets.add("raw-audio")
 
 
@@ -91,12 +112,15 @@ class AuditumCandidate:
             mime = entry["media_type"].partition(";")[0].lower()
             if entry["role"] == "media" or mime.startswith("audio/") or media_type_for_path(path).startswith("audio/"):
                 targets.add("raw-audio")
-            elif path.endswith(".json") or mime == "application/json" or mime.endswith("+json"):
+            elif path.lower().endswith(".json") or mime == "application/json" or mime.endswith("+json"):
                 try:
                     value = parse_json_strict(self.container.payloads[path], path=path)
                 except AuditumError as exc:
                     raise ValueError("Cannot inspect Auditum JSON for retention") from exc
                 _retained_fields(value, targets)
+            elif re.search(rb"data:audio/", self.container.payloads[path], re.IGNORECASE):
+                # Text and preview entries may contain audio URIs outside JSON.
+                targets.add("raw-audio")
 
         # A key and its value may be in different entries. Check the same
         # reconstructed SFL record and overlay payloads the store would admit.

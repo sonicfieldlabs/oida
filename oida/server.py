@@ -1604,7 +1604,9 @@ def create_app(
             raise HTTPException(423, "source acquisition exceeds covenant window")
         if remember and checker.forbids_retention("memory"):
             raise HTTPException(423, "source remembering withheld by active covenant")
-        if remember and auditum_candidate is not None:
+        # Outgoing offers can include retained material even when this owner
+        # does not store a new copy. Inspect the final projection in both directions.
+        if auditum_candidate is not None:
             for target in ("raw-audio", "location"):
                 if checker.forbids_retention(target) and target in auditum_candidate.retained:
                     raise HTTPException(423, f"Auditum {target} retention withheld by active covenant")

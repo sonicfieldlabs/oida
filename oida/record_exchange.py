@@ -361,7 +361,9 @@ def exchange_router(operations, journal, preflight):
                 archive_base64=base64.b64encode(raw_bytes).decode("ascii"),
                 covenant_content_included=False,
             )
-            _verify_exchange_source(packet, AuditumCandidate(raw_bytes))
+            candidate = AuditumCandidate(raw_bytes)
+            preflight("file", None, None, False, auditum_candidate=candidate)
+            _verify_exchange_source(packet, candidate)
             return packet
         except (ValueError, TypeError, KeyError) as exc:
             raise HTTPException(400, str(exc)) from exc
