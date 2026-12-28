@@ -232,7 +232,7 @@ dependencies = [
     { name = "referencing" },
 ]
 wheels = [
-    { filename = "akousma-0.12.0-py3-none-any.whl", hash = "sha256:36a6840ea18dc2a6edc17f2f4b9609d94e83712e34f079c094cb9b7144f19391" },
+    { filename = "akousma-0.12.0-py3-none-any.whl", hash = "sha256:6bf913606137c75d0bf0dccd5b9cc726e7ccfdc6f33c8ce55b4bbb1f7ccfc417" },
 ]
 
 [package.metadata]
@@ -259,7 +259,7 @@ dependencies = [
     { name = "uvicorn" },
 ]
 wheels = [
-    { filename = "akousmata-0.11.0-py3-none-any.whl", hash = "sha256:2c05d5d881f5c391c9bf3c68dcc6de86117bb6d2c98390cf4d3419a982d54d8e" },
+    { filename = "akousmata-0.11.0-py3-none-any.whl", hash = "sha256:c0f9ac301cadbde47dd59a4df51baab2f582c342f744bc65f7336750ec6abec9" },
 ]
 
 [package.metadata]

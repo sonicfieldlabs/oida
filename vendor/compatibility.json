@@ -25,9 +25,9 @@
       "distribution": "akousma",
       "version": "0.12.0",
       "wheel": "vendor/akousma-0.12.0-py3-none-any.whl",
-      "sha256": "36a6840ea18dc2a6edc17f2f4b9609d94e83712e34f079c094cb9b7144f19391",
+      "sha256": "6bf913606137c75d0bf0dccd5b9cc726e7ccfdc6f33c8ce55b4bbb1f7ccfc417",
       "source_repository": "earworm",
-      "base_commit": "ab47d22f3bd16af6b59fdb8d4b20a587610660ce",
+      "base_commit": "b7f38e889466931bac09635163269b6008722875",
       "build_state": "Unpublished offline wheel built from the committed source at base_commit.",
       "published": false
     },
@@ -35,9 +35,9 @@
       "distribution": "akousmata",
       "version": "0.11.0",
       "wheel": "vendor/akousmata-0.11.0-py3-none-any.whl",
-      "sha256": "2c05d5d881f5c391c9bf3c68dcc6de86117bb6d2c98390cf4d3419a982d54d8e",
+      "sha256": "c0f9ac301cadbde47dd59a4df51baab2f582c342f744bc65f7336750ec6abec9",
       "source_repository": "akousmata",
-      "base_commit": "63a92578a50c86807bd285c8d85656497c56935b",
+      "base_commit": "bbb4dff6f5b26d32e1cc05a4b806a62f21c04d06",
       "build_state": "Unpublished offline wheel built from the committed source at base_commit.",
       "published": false
     }

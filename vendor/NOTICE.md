@@ -6,6 +6,6 @@ Auditum Record (`auditum`) is Apache-2.0 (`sonicfieldlabs/auditum-record`); Earw
 
 Current Auditum Record v1.0-draft2 local wheel baseline:
 - `auditum` 0.2.0 (`auditum-record` commit `14a2c3bd21be834d5c418ef98de3b68d9fc6ec49`)
-- `akousma` 0.12.0 (`earworm` commit `ab47d22f3bd16af6b59fdb8d4b20a587610660ce`)
-- `akousmata` 0.11.0 (`akousmata` commit `63a92578a50c86807bd285c8d85656497c56935b`)
+- `akousma` 0.12.0 (`earworm` commit `b7f38e889466931bac09635163269b6008722875`)
+- `akousmata` 0.11.0 (`akousmata` commit `bbb4dff6f5b26d32e1cc05a4b806a62f21c04d06`)
 - `akouo-contract` 0.13.2 (`akouo` commit `836ac98dc63147977a1d3937846a376407e2ce3e`)

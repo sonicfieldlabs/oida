@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import os
+import posixpath
 import secrets
 import sys
 import threading
@@ -13,6 +14,7 @@ import time
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import unquote
 
 
 try:
@@ -169,6 +171,18 @@ from oida.routes.models import (
     EngineModelBody as EngineModelBody,
     SonicFieldRevealRequest as SonicFieldRevealRequest,
 )
+
+
+def _workspace_bound_read_path(path: str) -> bool:
+    normalized = posixpath.normpath("/" + unquote(path).lstrip("/"))
+    if normalized in {"/owner/changes", "/akousmata/auditum", "/library/api/auditum"}:
+        return True
+    if normalized.startswith(("/owner/changes/", "/akousmata/auditum/", "/library/api/auditum/")):
+        return True
+    return (
+        normalized.startswith("/library/api/constellations/")
+        and normalized.endswith("/auditum-collection")
+    )
 
 
 def _auditum_wire_limit(path: str, content_type: str) -> int | None:
@@ -701,11 +715,12 @@ def create_app(
 
     @app.middleware("http")
     async def _workspace_admission(request: Request, call_next: Any) -> Any:
+        request.scope.pop("oida_workspace_verified", None)
         if (
             workspace_id
             and workspace_generation
             and (
-                request.url.path.startswith(("/owner/changes", "/akousmata/auditum"))
+                _workspace_bound_read_path(request.url.path)
                 or request.method.upper() not in {"GET", "HEAD", "OPTIONS"}
             )
         ):
@@ -721,6 +736,7 @@ def create_app(
                         "detail": "oida refused a stale or mismatched workspace binding"
                     },
                 )
+            request.scope["oida_workspace_verified"] = True
         # The mounted navigator has its own request and store checks, but
         # it cannot see this Oída instance's incognito state or covenant.
         if request.method == "POST" and request.url.path.rstrip("/") == "/library/api/auditum/import":
@@ -781,6 +797,7 @@ def create_app(
     # mounted rather than forked, so standalone and embedded use share one app,
     # one store, and one watcher implementation.
     try:
+        from akousmata_app import server as _navigator_server
         from akousmata_app import watcher as _navigator_watcher
         from akousmata_app.server import app as navigator_app
         from akousmata_app.settings import (
@@ -791,7 +808,37 @@ def create_app(
         navigator_watcher = _navigator_watcher
         navigator_load_settings = _navigator_load_settings
         navigator_ensure_human_profile = _navigator_ensure_human_profile
-        app.mount("/library", navigator_app, name="akousmata-navigator")
+
+        _WORKSPACE_HEADER_NAMES = frozenset({
+            b"x-khipu-workspace", b"x-khipu-generation", b"x-khipu-binding",
+            b"x-telar-workspace", b"x-telar-generation", b"x-telar-binding",
+            b"x-centaur-workspace", b"x-centaur-generation", b"x-centaur-binding",
+        })
+
+        async def _mounted_navigator(scope: dict[str, Any], receive: Any, send: Any) -> None:
+            if (
+                scope.get("type") == "http"
+                and scope.get("oida_workspace_verified") is True
+                and workspace_id
+                and workspace_generation
+                and getattr(_navigator_server, "_WORKSPACE_ID", None) == workspace_id
+                and getattr(_navigator_server, "_WORKSPACE_GENERATION", None) == workspace_generation
+                and isinstance(getattr(_navigator_server, "_WORKSPACE_BINDING", None), str)
+            ):
+                filtered = [
+                    (k, v)
+                    for k, v in scope.get("headers", ())
+                    if k.lower() not in _WORKSPACE_HEADER_NAMES
+                ]
+                filtered.extend([
+                    (b"x-khipu-workspace", workspace_id.encode("latin-1")),
+                    (b"x-khipu-generation", workspace_generation.encode("latin-1")),
+                    (b"x-khipu-binding", _navigator_server._WORKSPACE_BINDING.encode("latin-1")),
+                ])
+                scope = {**scope, "headers": filtered}
+            await navigator_app(scope, receive, send)
+
+        app.mount("/library", _mounted_navigator, name="akousmata-navigator")
     except ImportError as exc:
         LOGGER.warning("akousmata navigator is unavailable: %s", exc)
 

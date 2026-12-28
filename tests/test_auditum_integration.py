@@ -543,27 +543,59 @@ def test_materialized_audio_requires_a_current_verified_archive(owner, tmp_path)
 
 
 def test_workspace_auth_applies_to_archive_inventory_and_mutations(tmp_path, monkeypatch):
+    from akousmata_app import constellations
+
     monkeypatch.setenv("AKOUSMATA_PATH", str(tmp_path / "store"))
     monkeypatch.setenv("OIDA_DATA_DIR", str(tmp_path / "owner"))
     monkeypatch.setenv("OIDA_AUTH_TOKEN", "test-owner")
     monkeypatch.setenv("LISTENINGSTACK_WORKSPACE_ID", "ws_0123456789abcdef01234567")
     monkeypatch.setenv("LISTENINGSTACK_WORKSPACE_GENERATION", "test-generation")
-    client = TestClient(create_app(profile="stub"), base_url="http://127.0.0.1")
+
+    with akousma.AkousmataStore(tmp_path / "store") as store:
+        rec = akousma.new_akousma(audio={"asset_id": "ws_clip"}, originating_app="oida", summary="bound encounter")
+        rec["provenance"]["consent_status"] = "owned"
+        rid = store.put(rec)
+        raw = store.export_record_as_auditum(rid)
+        stored = store.put_auditum(raw)
+        gid = stored["genesis_id"]
+    con = constellations.create("bound walk", akousma_ids=[rid])
+    cid = con["id"]
+
+    client = TestClient(create_app(profile="stub"), base_url="http://127.0.0.1", client=("127.0.0.1", 53001))
     auth = {"Authorization": "Bearer test-owner"}
+    ident = client.get("/owner/identity", headers=auth).json()
+    bound = {
+        **auth,
+        "X-Khipu-Workspace": ident["workspace_id"],
+        "X-Khipu-Generation": ident["generation"],
+        "X-Khipu-Binding": ident["binding"],
+    }
+    stale = {**bound, "X-Khipu-Binding": "0" * 64}
+    conflicting = {**bound, "X-Centaur-Workspace": "ws_other"}
+
     for method, path in (
-        ("GET", "/akousmata/auditum"), ("GET", "/akousmata/auditum/item"),
-        ("GET", "/akousmata/auditum/item/similar"),
-        ("POST", "/akousmata/auditum/export"), ("POST", "/akousmata/auditum/import"),
-        ("POST", "/owner/exchange/auditum-offer"), ("POST", "/owner/exchange/auditum-receive"),
+        ("GET", "/akousmata/auditum"),
+        ("GET", f"/akousmata/auditum/{gid}"),
+        ("GET", f"/akousmata/auditum/{gid}/similar"),
+        ("GET", "/library/api/auditum"),
+        ("GET", f"/library/api/auditum/{gid}"),
+        ("GET", f"/library/api/auditum/{gid}/similar"),
+        ("GET", f"/library/api/constellations/{cid}/auditum-collection"),
+        ("POST", "/akousmata/auditum/export"),
+        ("POST", "/akousmata/auditum/import"),
+        ("POST", "/library/api/auditum/import"),
+        ("POST", "/owner/exchange/auditum-offer"),
+        ("POST", "/owner/exchange/auditum-receive"),
     ):
         assert client.request(method, path).status_code == 401
         assert client.request(method, path, headers=auth).status_code == 409
-    ident = client.get("/owner/identity", headers=auth).json()
-    bound = {
-        **auth, "X-Khipu-Workspace": ident["workspace_id"],
-        "X-Khipu-Generation": ident["generation"], "X-Khipu-Binding": ident["binding"],
-    }
+        assert client.request(method, path, headers=stale).status_code == 409
+        assert client.request(method, path, headers=conflicting).status_code == 409
+
     assert client.get("/akousmata/auditum", headers=bound).status_code == 200
+    assert client.get(f"/akousmata/auditum/{gid}/similar", headers=bound).status_code == 200
+    assert client.get(f"/library/api/auditum/{gid}/similar", headers=bound).status_code == 200
+    assert client.get(f"/library/api/constellations/{cid}/auditum-collection", headers=bound).status_code == 200
 
 
 def _owned_audio(store):
