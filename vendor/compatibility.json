@@ -24,14 +24,14 @@
     },
     {
       "distribution": "akousmata",
-      "version": "0.10.7",
-      "wheel": "vendor/akousmata-0.10.7-py3-none-any.whl",
-      "sha256": "2dcaf13b6e1e4b739a5e937a01e66a687f0cbce5f1910807cce67f5790dc7fdb",
+      "version": "0.10.8",
+      "wheel": "vendor/akousmata-0.10.8-py3-none-any.whl",
+      "sha256": "1c66afc09535a445df74d627f101fa956eeca3e1ef9dc49b0c34a069d89f9343",
       "source_repository": "akousmata",
-      "base_commit": "cd70f09d027c5b429114be515a16c427602ff0a5",
-      "build_state": "Local source snapshot over base_commit. Hatchling 1.33.0 with SOURCE_DATE_EPOCH=1796947200. Unpublished.",
+      "base_commit": "99263ea03992be27ad603667651d2171e941c69e",
+      "build_state": "Built twice from committed inputs at base_commit with Hatchling 1.33.0 and SOURCE_DATE_EPOCH=1798421843. Byte-identical, unpublished. Inventory is git ls-tree -r -z HEAD -- akousmata_app static README.md pyproject.toml LICENSE.",
       "published": false,
-      "source_inventory_sha256": "15fee95f3459fd9b93407f96636fce0e3e9a43724d3d505e08e8908cc4814335"
+      "source_inventory_sha256": "b7fbff8ea383d3b5d503e5498ccd0a67618adbd54a0efe32eacd43c107e04c33"
     }
   ]
 }

@@ -73,6 +73,11 @@ def card(record: dict[str, Any]) -> dict[str, Any]:
 
 
 def _resolve_audio(store, record: dict[str, Any]) -> Path | None:
+    if "oida.spectral" in record.get("extensions", {}):
+        # A retained source may still exist while its grant denies playback.
+        from akousmata_app.records import resolve_audio_path
+
+        return resolve_audio_path(store, record, store_only=True)
     uri = str((record.get("audio") or {}).get("uri") or "")
     if uri.startswith("akousmata://"):
         path = store.resolve_uri(uri)
