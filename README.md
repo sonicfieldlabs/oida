@@ -2,7 +2,7 @@
 
 > **Public alpha · Open research release · Local-first · Open-source · Under active development**
 
-Oída (`0.20.0`; see [CHANGELOG.md](CHANGELOG.md) for release history) is a local listening
+Oída (`0.21.0`; see [CHANGELOG.md](CHANGELOG.md) for release history) is a local listening
 instrument and agentic gateway for sound files, microphones, system audio, streams, and primary
 inscriptions. It combines deterministic signal analysis with optional audio models, keeps
 observation separate from interpretation, and remembers a listening only when asked. A sound can
@@ -260,6 +260,15 @@ name **oída**.
 - Prompt-only **generation bridge** (`/generation/*`): derives editable
   creation prompts from listening events; audio rendering is delegated to
   optional adapters, and `relisten` compares generated audio back to source.
+- **Portable `.auditum` archives (`v1.0-draft3`)**: the Memory rail and
+  `oida memory export-auditum|import-auditum|inspect-auditum` export (redacted
+  by default with projection selector), import, and inspect `.auditum` archives
+  (`application/vnd.auditum+zip`) using safe DOM rendering. Authorized embedded
+  media streams from `/akousmata/auditum/{genesis_id}/media/{media_id}` and the
+  mounted `/library/api/auditum/{genesis_id}/media/{media_id}` with audience
+  forwarding, HTTP range support, and revocation/forgetting checks. Both
+  `/gateway` and `/owner/exchange/capabilities` advertise the active `.auditum`
+  capabilities and endpoints.
 - **Web dashboard** served by the daemon at `/`: one Listen surface (System /
   Mic / File with past/future direction), the session feed in the center
   (inline rename, tag filters, per-result actions), claims rendered by AKOÚŌ
@@ -292,10 +301,11 @@ component for explicit cultivation handoffs.
 
 | Component | Version / contract | Role in OÍDA |
 | --- | --- | --- |
-| [AKOÚŌ](https://github.com/sonicfieldlabs/akouo) | `akouo-contract 0.13.1` (pinned) / `akouo/v0.10` | Representation routes and complete-file scoped lifecycle beside the existing listening vocabulary and claim boundaries. |
-| [Earworm / Akousma](https://github.com/sonicfieldlabs/earworm) | `akousma 0.11.0` (pinned) / opt-in spec v1.9, listening circuits | Exact representation custody, current shared material uses and returns beside existing audio memory; listening circuits and run memory. |
-| [Akousmata](https://github.com/sonicfieldlabs/akousmata) | Pinned `akousmata 0.10.0` | Embedded library and private inscription reader with comparison, selected export and prepared returns; runs and circuits. |
-| OÍDA gateway | `sonicfield-oida 0.20.0` / `oida/gateway/v0.6` plus `oida/representation-execution/v1` | Versioned primary-text execution and adoption alongside existing REST, MCP, audio and host-perception paths. |
+| [AKOÚŌ](https://github.com/sonicfieldlabs/akouo) | `akouo-contract 0.13.2` (pinned) / `akouo/v0.10` | Representation routes and complete-file scoped lifecycle beside the existing listening vocabulary and claim boundaries. |
+| [Earworm / Akousma](https://github.com/sonicfieldlabs/earworm) | `akousma 0.13.0` (pinned) / opt-in spec v1.9, listening circuits | Exact representation custody, current shared material uses and returns beside existing audio memory; listening circuits, run memory, and Auditum mapping. |
+| [Akousmata](https://github.com/sonicfieldlabs/akousmata) | Pinned `akousmata 0.12.0` | Embedded library and private inscription reader with comparison, selected export, prepared returns, runs, circuits, and `.auditum` archive inspection/playback. |
+| [Auditum Record](https://github.com/sonicfieldlabs/auditum-record) | Pinned `auditum 0.3.0` / `v1.0-draft3` (`application/vnd.auditum+zip`) | Portable content-addressed listening archives, `auditum.policy/1` validation, fail-closed `policy_ref` verification, and 5-state reconstructability checks. |
+| OÍDA gateway | `sonicfield-oida 0.21.0` / `oida/gateway/v0.6` plus `oida/representation-execution/v1` | Versioned primary-text execution and adoption alongside existing REST, MCP, audio, `.auditum` exchange, and host-perception paths. |
 | [GERM](https://github.com/sonicfieldlabs/germ) | Optional owner; no version pinned | Explicit sound, prompt, and lineage handoff when separately installed and enabled; exact environment/owner qualification is separate. |
 | [Algophony](https://github.com/sonicfieldlabs/algophony) | Integration; no version pinned | Batch evaluation can consume the same AKOÚŌ reports and Earworm context. |
 | [ORAM](https://github.com/sonicfieldlabs/oram) | No version pinned | ORAM recordings and exports can be listened and remembered through the normal file surface; no special adapter is required. |
@@ -381,7 +391,13 @@ will not reveal, will not retain, will blur, or will refuse at certain hours;
 rules the daemon can execute are enforced at its input/content/output/
 retention gates, every line it cannot execute is carried verbatim as a
 commitment, and withholding lands on the record as counted, attributed
-absence — never silence. Write and activate covenants from the dashboard's
+absence, never silence. `Covenant.to_auditum_policy()` compiles active or
+matched covenants into schema-valid `auditum.policy/1` documents for fail-closed
+non-local `.auditum` export verification, and the retention gate refuses
+`reconstructable_spectral`, `invertible_codec_tokens`, and `unknown` feature
+references (and `low_res_spectral` when restricted) with HTTP 423 across archive
+import, canonical import, exchange reception, outgoing offers, and the mounted
+library. Write and activate covenants from the dashboard's
 Rules control, `PUT /covenant` + `POST /covenant/activate`, or the
 `oida_covenant` MCP tool. The layer is **empty by default**: sovereignty is
 opted into, never imposed, and a covenant governs the listener that adopted
@@ -407,6 +423,9 @@ uv run oida listen path/to/clip.wav --command /listen --server http://127.0.0.1:
 uv run oida live --start && uv run oida live --status <session_id>
 uv run oida background status|pause|resume|capture --seconds 10
 uv run oida memory list|search "machine hum"|export|forget <trace_id>
+uv run oida memory export-auditum <akousma_id> --projection redacted --output clip.auditum
+uv run oida memory import-auditum clip.auditum
+uv run oida memory inspect-auditum [genesis_id]
 ```
 
 Run the native macOS shell (builds, stages `apps/macos/dist/oida.app`, launches):

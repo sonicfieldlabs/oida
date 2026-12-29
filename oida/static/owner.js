@@ -39,12 +39,20 @@ function createOwnerSession(onChange) {
   }
 
   async function request(url, options = {}) {
-    if (new URL(url, window.location.href).origin !== window.location.origin) {
+    const target = new URL(url, window.location.href);
+    if (target.origin !== window.location.origin) {
       throw new Error("Oída requests must stay on the connected owner.");
     }
     const owner = await check();
     const headers = new Headers(options.headers);
-    if (owner.mode === "workspace" && !["GET", "HEAD", "OPTIONS"].includes((options.method || "GET").toUpperCase())) {
+    const method = (options.method || "GET").toUpperCase();
+    const path = target.pathname;
+    const workspaceBoundRead =
+      path === "/owner/changes" || path.startsWith("/owner/changes/") ||
+      path === "/akousmata/auditum" || path.startsWith("/akousmata/auditum/") ||
+      path === "/library/api/auditum" || path.startsWith("/library/api/auditum/") ||
+      (path.startsWith("/library/api/constellations/") && path.endsWith("/auditum-collection"));
+    if (owner.mode === "workspace" && (workspaceBoundRead || !["GET", "HEAD", "OPTIONS"].includes(method))) {
       headers.set("X-Khipu-Workspace", owner.workspace_id);
       headers.set("X-Khipu-Generation", owner.generation);
       headers.set("X-Khipu-Binding", owner.binding);

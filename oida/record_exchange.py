@@ -123,7 +123,7 @@ def _verify_exchange_source(packet: AuditumExchangePacket, candidate: AuditumCan
             raise ValueError("Missing media release declaration for this recipient")
 
 
-def exchange_router(operations, journal, preflight):
+def exchange_router(operations, journal, preflight, *, covenant_store=None):
     router = APIRouter()
 
     def validate_permission(record, ref):
@@ -143,6 +143,8 @@ def exchange_router(operations, journal, preflight):
 
     @router.get("/owner/exchange/capabilities")
     def capabilities():
+        import auditum
+
         return dict(
             contract=CONTRACT,
             recipient_id=journal.producer_id,
@@ -150,6 +152,26 @@ def exchange_router(operations, journal, preflight):
             required_contracts=REQUIRED,
             transport="owner_mediated",
             execution="record_transfer_only",
+            auditum=dict(
+                contract=AUDITUM_EXCHANGE_CONTRACT,
+                spec_version="v1.0-draft3",
+                package_version=auditum.__version__,
+                media_type="application/vnd.auditum+zip",
+                projections=["redacted", "thin", "absent", "full"],
+                default_projection="redacted",
+                policy_schema=auditum.POLICY_SCHEMA,
+                reconstructability_gate=True,
+                endpoints=dict(
+                    offer="/owner/exchange/auditum-offer",
+                    receive="/owner/exchange/auditum-receive",
+                    export="/akousmata/auditum/export",
+                    import_archive="/akousmata/auditum/import",
+                    list="/akousmata/auditum",
+                    inspect="/akousmata/auditum/{genesis_id}",
+                    media="/akousmata/auditum/{genesis_id}/media/{media_id}",
+                    similar="/akousmata/auditum/{genesis_id}/similar",
+                ),
+            ),
         )
 
     @router.post("/owner/exchange/offers")
@@ -345,6 +367,7 @@ def exchange_router(operations, journal, preflight):
                 media_release_audience=req.recipient_id,
                 media_release_authority=req.media_release_authority,
                 media_release_basis=req.media_release_basis,
+                covenant_store=covenant_store,
             )
             raw_bytes = exported["archive_bytes"]
             packet = AuditumExchangePacket(

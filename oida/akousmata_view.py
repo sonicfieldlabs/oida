@@ -120,9 +120,9 @@ def _ref(store, akousma_id: str) -> dict[str, Any]:
     return {"akousma_id": akousma_id, "summary": summary_line(record), "missing": False}
 
 
-def build_akousmata_router(preflight):
+def build_akousmata_router(preflight, *, covenant_store=None):
     from fastapi import APIRouter, Body, HTTPException, Query
-    from fastapi.responses import FileResponse
+    from fastapi.responses import FileResponse, Response, StreamingResponse
 
     from akousmata_app.records import _effective_related, effective_tags
     from akousmata_app.records import list_records as effective_records
@@ -270,6 +270,7 @@ def build_akousmata_router(preflight):
     @router.post("/auditum/export")
     def export_auditum_route(body: dict = Body(...)):
         import base64
+        from .auditum_retention import AuditumCandidate
         from .listening_bundles import export_auditum_passes, export_projection
 
         try:
@@ -291,9 +292,18 @@ def build_akousmata_router(preflight):
             preflight("file", None, None, False)
             with _store() as store:
                 if selector == "selections":
-                    return export_auditum_passes(store, selected, **body)
-                result = export_projection(store, selected, **body)
+                    exported = export_auditum_passes(
+                        store, selected, covenant_store=covenant_store, **body,
+                    )
+                    for item in exported.get("archives") or []:
+                        raw = base64.b64decode(item["archive_base64"], validate=True)
+                        preflight("file", None, None, False, auditum_candidate=AuditumCandidate(raw))
+                    return exported
+                result = export_projection(
+                    store, selected, covenant_store=covenant_store, **body,
+                )
                 raw_bytes = result.pop("archive_bytes", b"")
+                preflight("file", None, None, False, auditum_candidate=AuditumCandidate(raw_bytes))
                 result["archive_base64"] = base64.b64encode(raw_bytes).decode("ascii")
                 return result
         except KeyError as exc:
@@ -306,6 +316,7 @@ def build_akousmata_router(preflight):
         request: FastAPIRequest,
         verify_signatures: bool = Query(default=False),
         import_akousma: bool = Query(default=False),
+        audience: str | None = Query(default=None, min_length=1, max_length=256),
     ):
         import base64
         import json
@@ -357,6 +368,7 @@ def build_akousmata_router(preflight):
                     payload,
                     verify_signatures=verify_sigs,
                     import_akousma=do_import,
+                    audience=audience,
                 )
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -389,17 +401,92 @@ def build_akousmata_router(preflight):
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/auditum/{genesis_id}")
-    def inspect_auditum_route(genesis_id: str):
+    def inspect_auditum_route(
+        genesis_id: str,
+        audience: str | None = Query(default=None, min_length=1, max_length=256),
+    ):
+        from urllib.parse import urlencode
         from akousmata_app.auditum_io import inspect_auditum
 
         try:
             with _store() as store:
-                found = inspect_auditum(store, genesis_id)
+                found = inspect_auditum(store, genesis_id, audience=audience)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if found is None:
             raise HTTPException(status_code=404, detail=f"auditum not found: {genesis_id}")
+        for item in found.get("media") or []:
+            if isinstance(item, dict) and item.get("playable") and isinstance(item.get("id"), str):
+                url = f"/akousmata/auditum/{genesis_id}/media/{item['id']}"
+                if audience is not None:
+                    url += "?" + urlencode({"audience": audience})
+                item["media_url"] = url
         return found
+
+    @router.get("/auditum/{genesis_id}/media/{media_id}")
+    def auditum_media_route(
+        genesis_id: str,
+        media_id: str,
+        request: FastAPIRequest,
+        audience: str | None = Query(default=None, min_length=1, max_length=256),
+    ):
+        from akousmata_app.auditum_io import resolve_auditum_media
+        from akousmata_app.server import _iter_file_slice, _parse_byte_range
+
+        try:
+            with _store() as store:
+                resolved = resolve_auditum_media(
+                    store, genesis_id, media_id, audience=audience,
+                )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        total = resolved["byte_length"]
+        base_headers = {
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "no-store",
+            "ETag": f'"sha256:{resolved["sha256"]}"',
+            "X-Auditum-Media-Aligned-64": "true" if resolved["aligned_64"] else "false",
+        }
+        range_header = request.headers.get("range")
+        if range_header is not None:
+            ranges = (
+                request.headers.getlist("range")
+                if hasattr(request.headers, "getlist")
+                else [range_header]
+            )
+            parsed_range = _parse_byte_range(range_header, total) if len(ranges) == 1 else None
+            if parsed_range is None:
+                return Response(
+                    status_code=416,
+                    headers={**base_headers, "Content-Range": f"bytes */{total}"},
+                )
+            start, end = parsed_range
+            length = end - start + 1
+            return StreamingResponse(
+                _iter_file_slice(resolved["archive_path"], resolved["data_start"] + start, length),
+                status_code=206,
+                media_type=resolved["mime"],
+                headers={
+                    **base_headers,
+                    "Content-Range": f"bytes {start}-{end}/{total}",
+                    "Content-Length": str(length),
+                },
+            )
+
+        return StreamingResponse(
+            _iter_file_slice(resolved["archive_path"], resolved["data_start"], total),
+            status_code=200,
+            media_type=resolved["mime"],
+            headers={
+                **base_headers,
+                "Content-Length": str(total),
+            },
+        )
 
     @router.get("/auditum/{genesis_id}/similar")
     def similar_auditum_route(genesis_id: str, limit: int = Query(default=10, ge=1, le=50)):

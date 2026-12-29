@@ -126,12 +126,18 @@ _ASPECT_ALIASES = {
     "music identity": "song-identity", "canción": "song-identity", "cancion": "song-identity",
     "events": "events", "eventos": "events",
     "spectral detail": "spectral-detail", "spectral-detail": "spectral-detail", "features": "spectral-detail", "espectro": "spectral-detail",
+    "low-res spectral": "low-res-spectral", "low-res-spectral": "low-res-spectral",
+    "low res spectral": "low-res-spectral", "low_res_spectral": "low-res-spectral",
+    "espectro de baja resolución": "low-res-spectral", "espectro de baja resolucion": "low-res-spectral",
 }
 
 _RETAIN_ALIASES = {
     "raw audio": "raw-audio", "raw-audio": "raw-audio", "audio": "raw-audio", "audio crudo": "raw-audio",
     "memory": "memory", "memories": "memory", "memoria": "memory", "memorias": "memory",
     "location": "location", "lugar": "location", "ubicación": "location", "ubicacion": "location",
+    "low-res spectral": "low-res-spectral", "low-res-spectral": "low-res-spectral",
+    "low res spectral": "low-res-spectral", "low_res_spectral": "low-res-spectral",
+    "espectro de baja resolución": "low-res-spectral", "espectro de baja resolucion": "low-res-spectral",
 }
 
 _SECTION_ALIASES = {
@@ -139,6 +145,10 @@ _SECTION_ALIASES = {
     "commitments": "commitments", "compromisos": "commitments",
     "because": "because", "porque": "because", "por qué": "because", "por que": "because",
 }
+
+
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_POLICY_FENCE_RE = re.compile(r"^`{3,}\s*(?:auditum-policy-v1|listening-controls-v1)\s*$", re.MULTILINE)
 
 
 @dataclass
@@ -153,6 +163,7 @@ class Covenant:
     commitments: list[str] = field(default_factory=list)
     because: str = ""
     sha256: str = ""
+    raw_text: str | None = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -179,6 +190,149 @@ class Covenant:
 
     def rules_for(self, verb: str) -> list[dict[str, Any]]:
         return [rule for rule in self.rules if rule.get("verb") == verb]
+
+    def to_auditum_policy(self) -> dict[str, Any]:
+        """Compile this covenant into a schema-valid ``auditum.policy/1`` bundle.
+
+        If the original markdown carries an explicit ``auditum-policy-v1`` or
+        ``listening-controls-v1`` control fence, delegates directly to
+        ``auditum.compile_listening_markdown()``. Otherwise maps executable
+        covenant rules into ``auditum.policy/1`` constraints without emitting
+        raw covenant prose, validates via ``auditum.validate_policy()``, and
+        returns the same wrapper shape as ``compile_listening_markdown()``.
+        """
+        import auditum
+
+        if isinstance(self.raw_text, str) and _POLICY_FENCE_RE.search(self.raw_text):
+            compiled = auditum.compile_listening_markdown(self.raw_text)
+            if compiled["policy_id"].startswith("policy:") and self.id:
+                compiled = auditum.compile_listening_markdown(self.raw_text, policy_id=self.id[:256])
+            return compiled
+
+        source_sha = self.sha256
+        if not _SHA256_RE.fullmatch(source_sha):
+            canonical = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8")
+            source_sha = sha256(canonical).hexdigest()
+
+        forbidden: set[str] = set()
+        isolate: set[str] = set()
+        media_policy: dict[str, Any] = {}
+        feature_policy: dict[str, Any] = {}
+        redaction_policy: dict[str, Any] = {}
+        opacity: dict[str, Any] = {
+            "forbid_policy_prose_in_public_layers": True,
+            "forbid_silent_omission": True,
+        }
+        window_caps: list[float] = []
+        quiet_ranges: list[dict[str, int]] = []
+        coarsen_kms: list[float] = []
+
+        for rule in self.rules:
+            verb = rule.get("verb")
+            subjects = set(rule.get("subjects") or [])
+            args = rule.get("args") if isinstance(rule.get("args"), dict) else {}
+            if verb == "ignore":
+                if "speech" in subjects:
+                    forbidden.update({"speech_transcript", "speaker_identity", "speaker_biometrics"})
+                    isolate.update({"transcript", "identity", "biometric"})
+            elif verb == "do_not_reveal":
+                if "transcript" in subjects:
+                    forbidden.add("speech_transcript")
+                    isolate.add("transcript")
+                if "speaker-identity" in subjects:
+                    forbidden.add("speaker_identity")
+                    isolate.add("identity")
+                if "affect" in subjects:
+                    forbidden.add("affect")
+                if "location" in subjects:
+                    forbidden.add("exact_location")
+                    isolate.add("location")
+                if "song-identity" in subjects:
+                    forbidden.add("song_identity")
+                if "events" in subjects:
+                    forbidden.add("raw_events")
+                if "spectral-detail" in subjects:
+                    forbidden.add("spectral_detail")
+                    feature_policy["allow_low_res_spectral"] = False
+                if "low-res-spectral" in subjects:
+                    feature_policy["allow_low_res_spectral"] = False
+            elif verb == "do_not_retain":
+                if "raw-audio" in subjects:
+                    media_policy["allowed_statuses"] = ["withheld", "absent"]
+                    media_policy["forbid_audio_previews"] = True
+                    forbidden.add("inline_audio")
+                    feature_policy["forbid_reconstructable_features"] = True
+                if "location" in subjects:
+                    forbidden.add("exact_location")
+                    isolate.add("location")
+                if "low-res-spectral" in subjects:
+                    feature_policy["allow_low_res_spectral"] = False
+                if "memory" in subjects:
+                    opacity["coded_silence_default_outcome"] = "refuse"
+            elif verb == "coarsen" and "location" in subjects:
+                try:
+                    km = float(args.get("km", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    km = 0.0
+                if math.isfinite(km) and km >= 0:
+                    coarsen_kms.append(km)
+            elif verb == "max_window":
+                try:
+                    secs = float(args.get("seconds", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    secs = 0.0
+                if math.isfinite(secs) and secs > 0:
+                    window_caps.append(secs)
+            elif verb == "quiet_hours":
+                try:
+                    sh, sm = (int(part) for part in str(args.get("start")).split(":"))
+                    eh, em = (int(part) for part in str(args.get("end")).split(":"))
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= em <= 59 and (0 <= eh <= 23 or (eh == 24 and em == 0)):
+                    quiet_ranges.append(
+                        {"start_hour": sh, "start_minute": sm, "end_hour": eh, "end_minute": em}
+                    )
+            elif verb == "require_speech_free_audio":
+                media_policy["require_speech_free"] = True
+
+        if window_caps:
+            media_policy["max_window_ms"] = min(window_caps) * 1000.0
+        if quiet_ranges:
+            media_policy["quiet_hours_utc"] = quiet_ranges
+        if isolate:
+            redaction_policy["isolate_categories"] = sorted(isolate)
+        if coarsen_kms:
+            redaction_policy["location_coarsening_km"] = max(coarsen_kms)
+
+        constraints: dict[str, Any] = {"opacity_and_silence": opacity}
+        if forbidden:
+            constraints["forbidden_extractions"] = sorted(forbidden)
+        if media_policy:
+            constraints["media_policy"] = media_policy
+        if feature_policy:
+            constraints["feature_policy"] = feature_policy
+        if redaction_policy:
+            constraints["redaction_policy"] = redaction_policy
+
+        policy_doc: dict[str, Any] = {
+            "schema": auditum.POLICY_SCHEMA,
+            "policy_id": str(self.id or "covenant")[:256],
+            "source_grammar": "oida-covenant-v1",
+            "source_document_sha256": source_sha,
+            "constraints": constraints,
+        }
+        if self.version:
+            policy_doc["policy_version"] = str(self.version)[:64]
+
+        validated = auditum.validate_policy(policy_doc)
+        profile_sha = auditum.policy_profile_sha256(validated)
+        return {
+            "policy": validated,
+            "policy_id": validated["policy_id"],
+            "source_document_sha256": validated["source_document_sha256"],
+            "policy_profile_sha256": profile_sha,
+        }
 
 
 def _slugify(value: str) -> str:
@@ -319,6 +473,7 @@ def parse_covenant(text: str, *, fallback_name: str = "covenant") -> Covenant:
         commitments=commitments,
         because="\n".join(because_lines),
         sha256=sha256(text.encode("utf-8")).hexdigest(),
+        raw_text=text,
     )
 
 
@@ -668,6 +823,10 @@ class CovenantEngine:
     def forbids_spectral_detail(self) -> bool:
         return "spectral-detail" in self._withheld_aspects()
 
+    def forbids_low_res_spectral(self) -> bool:
+        retained = [s for rule in self.covenant.rules_for("do_not_retain") for s in rule.get("subjects", [])]
+        return "low-res-spectral" in self._withheld_aspects() or "low-res-spectral" in retained
+
     # -- the record ------------------------------------------------------------
     def event_block(self, *, rules_applied: list[str], withheld: list[dict[str, Any]]) -> dict[str, Any]:
         block = self.covenant.reference()
@@ -765,6 +924,21 @@ class CovenantStore:
         if text is None:
             return None
         return parse_covenant(text, fallback_name=name)
+
+    def find_matching(self, policy_id: str, policy_sha256: str) -> Covenant | None:
+        """Locate a local covenant matching an archive policy_ref by id and source SHA-256."""
+        with self._lock:
+            active = self.active()
+            if active is not None and active.id == policy_id and active.sha256 == policy_sha256:
+                return active
+            for name in self.list():
+                text = self.read(name)
+                if text is None:
+                    continue
+                parsed = parse_covenant(text, fallback_name=name)
+                if parsed.id == policy_id and parsed.sha256 == policy_sha256:
+                    return parsed
+        return None
 
     def engine(self, *, override_name: str | None = None) -> CovenantEngine | None:
         """The active engine — or one for a named covenant when a request

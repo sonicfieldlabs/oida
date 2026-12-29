@@ -224,20 +224,20 @@ requires-dist = [
 
 [[package]]
 name = "akousma"
-version = "0.12.0"
-source = { path = "vendor/akousma-0.12.0-py3-none-any.whl" }
+version = "0.13.0"
+source = { path = "vendor/akousma-0.13.0-py3-none-any.whl" }
 dependencies = [
     { name = "auditum" },
     { name = "jsonschema" },
     { name = "referencing" },
 ]
 wheels = [
-    { filename = "akousma-0.12.0-py3-none-any.whl", hash = "sha256:53add4fd0232c6e55b2603f2fda618262ddedc240a2587a23e7e00f61da9fcc3" },
+    { filename = "akousma-0.13.0-py3-none-any.whl", hash = "sha256:279e66dc54aa2e5ffb22fc537e7d6109a423bffab1530daab523bbd5d69280a5" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "auditum", specifier = ">=0.2.0" },
+    { name = "auditum", specifier = ">=0.3.0" },
     { name = "jsonschema", specifier = ">=4.22" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "referencing", specifier = ">=0.35" },
@@ -246,8 +246,8 @@ provides-extras = ["dev"]
 
 [[package]]
 name = "akousmata"
-version = "0.11.0"
-source = { path = "vendor/akousmata-0.11.0-py3-none-any.whl" }
+version = "0.12.0"
+source = { path = "vendor/akousmata-0.12.0-py3-none-any.whl" }
 dependencies = [
     { name = "akouo-contract" },
     { name = "akousma" },
@@ -259,14 +259,14 @@ dependencies = [
     { name = "uvicorn" },
 ]
 wheels = [
-    { filename = "akousmata-0.11.0-py3-none-any.whl", hash = "sha256:fa9b1999ad2e67c0f50c7372bcc398032592e1105bb544fcaf0bcc26a4aa0605" },
+    { filename = "akousmata-0.12.0-py3-none-any.whl", hash = "sha256:034889418e5c5809bb975b590f6cd0adba040328b7b1ec4691a949467741199a" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "akouo-contract", specifier = ">=0.13.2" },
-    { name = "akousma", specifier = ">=0.12.0" },
-    { name = "auditum", specifier = ">=0.2.0" },
+    { name = "akousma", specifier = ">=0.13.0" },
+    { name = "auditum", specifier = ">=0.3.0" },
     { name = "fastapi", specifier = ">=0.139" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27" },
     { name = "httpx2", marker = "extra == 'dev'", specifier = ">=2.12,<3" },
@@ -377,10 +377,10 @@ wheels = [
 
 [[package]]
 name = "auditum"
-version = "0.2.0"
-source = { path = "vendor/auditum-0.2.0-py3-none-any.whl" }
+version = "0.3.0"
+source = { path = "vendor/auditum-0.3.0-py3-none-any.whl" }
 wheels = [
-    { filename = "auditum-0.2.0-py3-none-any.whl", hash = "sha256:92622f94a75f5d8b639e2a7984240ecb7439c1f20af52548dad3e423754714b0" },
+    { filename = "auditum-0.3.0-py3-none-any.whl", hash = "sha256:29e69767ebe1af2ed8db4a12cc3a78285fb93853dfe1d3076ff3df66d6f7161a" },
 ]
 
 [package.metadata]
@@ -2614,7 +2614,7 @@ wheels = [
 
 [[package]]
 name = "sonicfield-oida"
-version = "0.20.0"
+version = "0.21.0"
 source = { editable = "." }
 dependencies = [
     { name = "akouo-contract" },
@@ -2662,11 +2662,11 @@ speech-privacy = [
 requires-dist = [
     { name = "accelerate", marker = "extra == 'moss'", specifier = ">=1.15.0" },
     { name = "akouo-contract", path = "vendor/akouo_contract-0.13.2-py3-none-any.whl" },
-    { name = "akousma", path = "vendor/akousma-0.12.0-py3-none-any.whl" },
-    { name = "akousmata", path = "vendor/akousmata-0.11.0-py3-none-any.whl" },
+    { name = "akousma", path = "vendor/akousma-0.13.0-py3-none-any.whl" },
+    { name = "akousmata", path = "vendor/akousmata-0.12.0-py3-none-any.whl" },
     { name = "anyio", specifier = ">=4.14.2,<5" },
     { name = "audioop-lts", marker = "python_full_version >= '3.13' and extra == 'songid'", specifier = ">=0.2.2" },
-    { name = "auditum", path = "vendor/auditum-0.2.0-py3-none-any.whl" },
+    { name = "auditum", path = "vendor/auditum-0.3.0-py3-none-any.whl" },
     { name = "fastapi", specifier = ">=0.139" },
     { name = "fsspec", marker = "extra == 'moss'", specifier = ">=2026.6.0" },
     { name = "httpx2", specifier = ">=2.12,<3" },

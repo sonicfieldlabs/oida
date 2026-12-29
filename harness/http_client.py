@@ -87,7 +87,8 @@ def _request_json(
     headers = {}
     if method != "GET" or endpoint not in {"/health", "/owner/identity"}:
         paired = _owner_headers(server, timeout=timeout)
-        if method != "GET" or endpoint.startswith("/owner/changes"):
+        route = endpoint.split("?", 1)[0]
+        if method != "GET" or route.startswith(("/owner/changes", "/akousmata/auditum", "/library/api/auditum")):
             headers = paired
     response = UrllibJsonTransport(max_response_bytes=MAX_RESPONSE_BYTES).request(
         method,

@@ -13,7 +13,7 @@
   </script>
   <link rel="icon" href="/static/icons/favicon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png" />
-  <link rel="stylesheet" href="/static/styles.css?v=31" />
+  <link rel="stylesheet" href="/static/styles.css?v=32" />
   <link rel="manifest" href="/static/manifest.webmanifest" />
 </head>
 <body>
@@ -52,7 +52,21 @@
           <div class="memory-search">
             <input type="text" id="memorySearch" placeholder="search Akousmata memory…" />
           </div>
+          <div class="memory-auditum-controls" aria-label="Auditum archive controls">
+            <select id="memoryAuditumProjection" class="quiet-select" aria-label="Auditum export projection">
+              <option value="redacted" selected>redacted</option>
+              <option value="thin">thin</option>
+              <option value="absent">absent</option>
+              <option value="full">full</option>
+            </select>
+            <button type="button" class="pill-button small" id="memoryAuditumImport">Import .auditum</button>
+            <input type="file" id="memoryAuditumFile" accept=".auditum,application/vnd.auditum+zip,application/zip" hidden />
+          </div>
           <div class="memory-list" id="memoryList"></div>
+          <details class="memory-auditum-fold" id="memoryAuditumFold">
+            <summary>Archives</summary>
+            <div class="memory-list" id="memoryAuditumList"></div>
+          </details>
         </details>
       </div>
     </aside>
@@ -530,8 +544,8 @@
   </dialog>
 
 </main>
-  <script src="/static/owner.js?v=31"></script>
-  <script src="/static/agent-listening.js?v=31"></script>
-  <script src="/static/app.js?v=31"></script>
+  <script src="/static/owner.js?v=32"></script>
+  <script src="/static/agent-listening.js?v=32"></script>
+  <script src="/static/app.js?v=32"></script>
 </body>
 </html>

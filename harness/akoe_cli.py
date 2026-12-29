@@ -70,10 +70,29 @@ def main() -> None:
     background.add_argument("--remember", action="store_true")
     add_common_options(background)
 
-    memory = sub.add_parser("memory", help="Browse, search, export, or forget Akousmata traces.")
-    memory.add_argument("action", nargs="?", default="list", choices=["list", "search", "export", "forget"])
+    memory = sub.add_parser(
+        "memory",
+        help="Browse, search, export, import, inspect, or forget Akousmata traces and .auditum archives.",
+    )
+    memory.add_argument(
+        "action",
+        nargs="?",
+        default="list",
+        choices=["list", "search", "export", "forget", "export-auditum", "import-auditum", "inspect-auditum"],
+    )
     memory.add_argument("query", nargs="?")
     memory.add_argument("--trace-id", default=None)
+    memory.add_argument("--akousma-id", default=None)
+    memory.add_argument("--genesis-id", default=None)
+    memory.add_argument("--path", default=None)
+    memory.add_argument("--output", "-o", default=None)
+    memory.add_argument("--projection", choices=["redacted", "thin", "absent", "full"], default="redacted")
+    memory.add_argument("--include-audio", action="store_true")
+    memory.add_argument("--audience", default=None)
+    memory.add_argument("--authority", default=None)
+    memory.add_argument("--basis", default=None)
+    memory.add_argument("--verify-signatures", action="store_true")
+    memory.add_argument("--import-akousma", action="store_true")
     memory.add_argument("--limit", type=int, default=None)
     add_common_options(memory)
 
@@ -248,12 +267,77 @@ def run_background(args: argparse.Namespace) -> None:
 
 
 def run_memory(args: argparse.Namespace) -> None:
+    import base64
+
+    max_auditum_bytes = 64 * 1024 * 1024
     if args.action == "forget":
         if not args.trace_id and not args.query:
             raise SystemExit("oida memory forget requires --trace-id or a trace id argument")
         result = post_json(args.server, "/memory/forget", {"trace_id": args.trace_id or args.query})
+    elif args.action == "export-auditum":
+        akousma_id = args.akousma_id or args.query
+        if not akousma_id:
+            raise SystemExit("oida memory export-auditum requires --akousma-id or an akousma id argument")
+        payload: dict[str, object] = {
+            "akousma_id": akousma_id,
+            "projection": args.projection,
+            "include_audio": bool(args.include_audio),
+        }
+        if args.audience:
+            payload["media_release_audience"] = args.audience
+        if args.authority:
+            payload["media_release_authority"] = args.authority
+        if args.basis:
+            payload["media_release_basis"] = args.basis
+        result = dict(post_json(args.server, "/akousmata/auditum/export", payload))
+        if args.output:
+            encoded = result.pop("archive_base64", None)
+            if not isinstance(encoded, str):
+                raise SystemExit("Server response did not include archive_base64")
+            raw = base64.b64decode(encoded, validate=True)
+            out_path = Path(args.output).expanduser()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = out_path.with_name(f".{out_path.name}.tmp")
+            tmp_path.write_bytes(raw)
+            tmp_path.replace(out_path)
+            result["output_path"] = str(out_path)
+    elif args.action == "import-auditum":
+        target = args.path or args.query
+        if not target:
+            raise SystemExit("oida memory import-auditum requires --path or an archive path argument")
+        archive_path = Path(target).expanduser()
+        if not archive_path.is_file():
+            raise SystemExit(f"Auditum archive not found: {archive_path}")
+        if archive_path.stat().st_size > max_auditum_bytes:
+            raise SystemExit(f"Auditum archive exceeds {max_auditum_bytes} bytes")
+        raw = archive_path.read_bytes()
+        endpoint = "/akousmata/auditum/import"
+        if args.audience:
+            endpoint += "?" + urlencode({"audience": args.audience})
+        result = post_json(
+            args.server,
+            endpoint,
+            {
+                "archive_base64": base64.b64encode(raw).decode("ascii"),
+                "verify_signatures": bool(args.verify_signatures),
+                "import_akousma": bool(args.import_akousma),
+            },
+        )
+    elif args.action == "inspect-auditum":
+        genesis_id = args.genesis_id or args.query
+        if genesis_id:
+            endpoint = f"/akousmata/auditum/{genesis_id}"
+            if args.audience:
+                endpoint += "?" + urlencode({"audience": args.audience})
+            result = get_json(args.server, endpoint)
+        else:
+            params: dict[str, object] = {}
+            if args.limit:
+                params["limit"] = args.limit
+            query = urlencode(params)
+            result = get_json(args.server, f"/akousmata/auditum?{query}" if query else "/akousmata/auditum")
     else:
-        params: dict[str, object] = {}
+        params = {}
         if args.action == "search" and args.query:
             params["q"] = args.query
         if args.limit:

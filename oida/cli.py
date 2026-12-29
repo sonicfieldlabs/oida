@@ -32,7 +32,7 @@ harness commands:
   corpus-qa Answer from a merged sweep timeline.
   live      Start, inspect, stop, or describe live local listening.
   background Inspect, pause/resume, or quick-capture from the background runtime.
-  memory    Browse, search, export, or forget Akousmata traces.
+  memory    Browse, search, export/import/inspect .auditum, or forget Akousmata traces.
   bench     Benchmark report latency, memory, and output throughput.
 
 Legacy `hmm` and `aear` command aliases are still installed for existing scripts.

@@ -742,7 +742,11 @@ def create_app(
             request.scope["oida_workspace_verified"] = True
         # The mounted navigator has its own request and store checks, but
         # it cannot see this Oída instance's incognito state or covenant.
-        if request.method == "POST" and request.url.path.rstrip("/") == "/library/api/auditum/import":
+        if (
+            request.method == "POST"
+            and posixpath.normpath("/" + unquote(request.url.path).lstrip("/"))
+            == "/library/api/auditum/import"
+        ):
             from .auditum_retention import AuditumCandidate
 
             content_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
@@ -1656,6 +1660,29 @@ def create_app(
             for target in ("raw-audio", "location"):
                 if checker.forbids_retention(target) and target in auditum_candidate.retained:
                     raise HTTPException(423, f"Auditum {target} retention withheld by active covenant")
+            states = auditum_candidate.reconstructability_states
+            if checker.forbids_retention("raw-audio"):
+                blocked = sorted(
+                    states & {"reconstructable_spectral", "invertible_codec_tokens", "unknown"}
+                )
+                if blocked:
+                    raise HTTPException(
+                        423,
+                        "Auditum reconstructable feature retention withheld by active covenant "
+                        f"({', '.join(blocked)})",
+                    )
+            if (checker.forbids_spectral_detail() or checker.forbids_low_res_spectral()) and (
+                "low_res_spectral" in states
+            ):
+                raise HTTPException(
+                    423,
+                    "Auditum low_res_spectral feature retention withheld by active covenant",
+                )
+            if checker.forbids_spectral_detail() and auditum_candidate.has_spectral_features:
+                raise HTTPException(
+                    423,
+                    "Auditum spectral feature retention withheld by active covenant",
+                )
         return checker
 
     def unscreened_audio_preflight(source_type, seconds, preset_id, remember, consent_granted=False):
@@ -1711,13 +1738,15 @@ def create_app(
     try:
         from .akousmata_view import build_akousmata_router
 
-        app.include_router(build_akousmata_router(source_preflight))
+        app.include_router(build_akousmata_router(source_preflight, covenant_store=covenant_store))
     except (ImportError, RuntimeError):
         pass  # akousma package not installed; oída still boots without the view
 
     from oida.record_exchange import exchange_router
 
-    app.include_router(exchange_router(operations, owner_journal, source_preflight))
+    app.include_router(
+        exchange_router(operations, owner_journal, source_preflight, covenant_store=covenant_store)
+    )
     from oida.reasoning_workspace import Workspace, workspace_router
 
     def workspace_event_policy(event):
