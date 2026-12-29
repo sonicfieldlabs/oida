@@ -50,6 +50,7 @@ function createOwnerSession(onChange) {
     const workspaceBoundRead =
       path === "/owner/changes" || path.startsWith("/owner/changes/") ||
       path === "/akousmata/auditum" || path.startsWith("/akousmata/auditum/") ||
+      path.startsWith("/akousmata/audio/") ||
       path === "/library/api/auditum" || path.startsWith("/library/api/auditum/") ||
       (path.startsWith("/library/api/constellations/") && path.endsWith("/auditum-collection"));
     if (owner.mode === "workspace" && (workspaceBoundRead || !["GET", "HEAD", "OPTIONS"].includes(method))) {

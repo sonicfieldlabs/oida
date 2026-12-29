@@ -132,6 +132,7 @@ class AuditumCandidate:
         layers, _ = self.layers_and_disclosures
         states: set[str] = set()
         referenced_paths: set[str] = set()
+        referenced_shas: set[str] = set()
 
         for layer in layers.values():
             raw_refs = layer.get("feature_refs")
@@ -143,13 +144,18 @@ class AuditumCandidate:
                     continue
                 if isinstance(fref.get("path"), str):
                     referenced_paths.add(fref["path"])
+                elif isinstance(fref.get("sha256"), str):
+                    referenced_shas.add(fref["sha256"].removeprefix("sha256:").lower())
                 try:
                     states.add(auditum.effective_reconstructability(fref))
                 except auditum.AuditumError:
                     states.add("unknown")
 
         for path, entry in manifest["entries"].items():
-            if entry.get("role") == "feature" and path not in referenced_paths:
+            if entry.get("role") != "feature":
+                continue
+            entry_sha = str(entry.get("sha256") or "").lower()
+            if path not in referenced_paths and entry_sha not in referenced_shas:
                 states.add("unknown")
 
         return frozenset(states)

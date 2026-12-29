@@ -1,14 +1,27 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import threading
+import urllib.error
+import urllib.request
 
-from oida.reasoning.providers.base import UrllibJsonTransport, join_url
+from oida.reasoning.providers.base import (
+    MAX_ERROR_CHARS,
+    ProviderTransportError,
+    UrllibJsonTransport,
+    _NoRedirectHandler,
+    endpoint_locality,
+    join_url,
+    sanitize_error,
+    validate_http_url,
+)
 from oida.workspace_compat import _compat_env, workspace_generation, workspace_id
 
 
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_BINARY_RESPONSE_BYTES = 64 * 1024 * 1024
 _owner_lock = threading.Lock()
 _owners: dict[str, tuple[str | None, str | None, str]] = {}
 
@@ -72,6 +85,55 @@ def post_json(server: str, endpoint: str, payload: dict[str, object], timeout: i
 
 def put_json(server: str, endpoint: str, payload: dict[str, object], timeout: int = 600) -> dict[str, object]:
     return _request_json("PUT", server, endpoint, payload=payload, timeout=timeout)
+
+
+def post_bytes(
+    server: str,
+    endpoint: str,
+    payload: dict[str, object],
+    *,
+    accept: str = "application/vnd.auditum+zip",
+    timeout: int = 600,
+    max_response_bytes: int = MAX_BINARY_RESPONSE_BYTES,
+) -> tuple[bytes, dict[str, str]]:
+    """POST JSON to the owner and stream a bounded binary response without Base64 inflation."""
+    paired = _owner_headers(server, timeout=timeout)
+    url = join_url(server, endpoint)
+    validate_http_url(url, allow_query=True)
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    merged = _headers({
+        "Accept": accept,
+        "Content-Type": "application/json",
+        **paired,
+    })
+    request = urllib.request.Request(url, data=body, headers=merged, method="POST")
+    handlers: list[object] = [_NoRedirectHandler()]
+    if endpoint_locality(url) == "local":
+        handlers.insert(0, urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            chunks = bytearray()
+            while True:
+                chunk = response.read(min(65536, max_response_bytes + 1 - len(chunks)))
+                if not chunk:
+                    break
+                chunks.extend(chunk)
+                if len(chunks) > max_response_bytes:
+                    raise ProviderTransportError("Owner binary response exceeded size limit")
+            resp_headers = {k.lower(): v for k, v in response.headers.items()}
+            return bytes(chunks), resp_headers
+    except urllib.error.HTTPError as exc:
+        raw = exc.read(MAX_ERROR_CHARS).decode("utf-8", errors="replace")
+        raise ProviderTransportError(
+            f"HTTP {exc.code}: {sanitize_error(raw)}",
+            status=int(exc.code),
+            submitted=True,
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise ProviderTransportError(
+            f"HTTP connection failed: {exc.reason}", submitted=True
+        ) from exc
 
 
 def _request_json(

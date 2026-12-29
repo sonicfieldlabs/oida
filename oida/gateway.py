@@ -51,7 +51,7 @@ def _auditum_capability() -> dict[str, Any]:
             "spec_version": "v1.0-draft3",
             "package_version": auditum.__version__,
             "media_type": "application/vnd.auditum+zip",
-            "projections": ["redacted", "thin", "absent", "full"],
+            "projections": ["full", "redacted", "absent"],
             "default_projection": "redacted",
             "policy_schema": auditum.POLICY_SCHEMA,
             "reconstructability_gate": True,

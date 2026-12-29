@@ -268,17 +268,25 @@ def build_akousmata_router(preflight, *, covenant_store=None):
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.post("/auditum/export")
-    def export_auditum_route(body: dict = Body(...)):
+    def export_auditum_route(
+        body: dict = Body(...),
+        format: str = Query(default="json"),
+    ):
         import base64
+        import re
         from .auditum_retention import AuditumCandidate
         from .listening_bundles import export_auditum_passes, export_projection
 
+        if format not in ("json", "binary"):
+            raise HTTPException(status_code=400, detail="format must be 'json' or 'binary'")
         try:
             selectors = set(body) & {"akousma_id", "selections"}
             if len(selectors) != 1:
                 raise ValueError("Expected either akousma_id or selections")
             selector = selectors.pop()
             selected = body.pop(selector)
+            if format == "binary" and selector != "akousma_id":
+                raise ValueError("Binary export supports a single akousma_id only")
             if selector == "akousma_id" and not isinstance(selected, str):
                 raise ValueError("Expected akousma_id string")
             unknown = set(body) - {
@@ -304,6 +312,22 @@ def build_akousmata_router(preflight, *, covenant_store=None):
                 )
                 raw_bytes = result.pop("archive_bytes", b"")
                 preflight("file", None, None, False, auditum_candidate=AuditumCandidate(raw_bytes))
+                if format == "binary":
+                    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", str(result["akousma_id"])).strip("-.") or "archive"
+                    return Response(
+                        content=raw_bytes,
+                        media_type="application/vnd.auditum+zip",
+                        headers={
+                            "Cache-Control": "no-store",
+                            "Content-Disposition": f'attachment; filename="{safe_name}-{result["projection"]}.auditum"',
+                            "X-Auditum-Contract": str(result.get("contract") or ""),
+                            "X-Auditum-Akousma-Id": str(result["akousma_id"]),
+                            "X-Auditum-Genesis-Id": str(result["genesis_id"]),
+                            "X-Auditum-Projection": str(result["projection"]),
+                            "X-Auditum-SHA256": str(result["sha256"]),
+                            "Content-Length": str(len(raw_bytes)),
+                        },
+                    )
                 result["archive_base64"] = base64.b64encode(raw_bytes).decode("ascii")
                 return result
         except KeyError as exc:

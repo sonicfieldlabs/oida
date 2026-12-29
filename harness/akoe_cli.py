@@ -12,7 +12,7 @@ from harness.akouo.loader import AkouoLoader
 from harness.benchmark import run_report_benchmark
 from harness.corpus import answer_timeline_question, load_timeline, timeline_entry, timeline_path_for_folder, write_timeline
 from harness.dialog import append_turn, context_text, default_session_id, load_session, save_session, session_path
-from harness.http_client import get_json, post_json
+from harness.http_client import get_json, post_bytes, post_json
 from harness.journal import append_lexicon_entry, render_journal, write_json, write_session
 
 AUDIO_EXTS = {".wav", ".wave", ".aiff", ".aif", ".flac", ".mp3", ".m4a", ".ogg"}
@@ -86,7 +86,7 @@ def main() -> None:
     memory.add_argument("--genesis-id", default=None)
     memory.add_argument("--path", default=None)
     memory.add_argument("--output", "-o", default=None)
-    memory.add_argument("--projection", choices=["redacted", "thin", "absent", "full"], default="redacted")
+    memory.add_argument("--projection", choices=["redacted", "absent", "full"], default="redacted")
     memory.add_argument("--include-audio", action="store_true")
     memory.add_argument("--audience", default=None)
     memory.add_argument("--authority", default=None)
@@ -289,18 +289,30 @@ def run_memory(args: argparse.Namespace) -> None:
             payload["media_release_authority"] = args.authority
         if args.basis:
             payload["media_release_basis"] = args.basis
-        result = dict(post_json(args.server, "/akousmata/auditum/export", payload))
         if args.output:
-            encoded = result.pop("archive_base64", None)
-            if not isinstance(encoded, str):
-                raise SystemExit("Server response did not include archive_base64")
-            raw = base64.b64decode(encoded, validate=True)
+            raw, headers = post_bytes(
+                args.server,
+                "/akousmata/auditum/export?format=binary",
+                payload,
+                accept="application/vnd.auditum+zip",
+                max_response_bytes=max_auditum_bytes,
+            )
             out_path = Path(args.output).expanduser()
             out_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_path = out_path.with_name(f".{out_path.name}.tmp")
             tmp_path.write_bytes(raw)
             tmp_path.replace(out_path)
-            result["output_path"] = str(out_path)
+            result = {
+                "contract": headers.get("x-auditum-contract") or "akousmata/auditum-io/v1",
+                "akousma_id": headers.get("x-auditum-akousma-id") or akousma_id,
+                "genesis_id": headers.get("x-auditum-genesis-id"),
+                "projection": headers.get("x-auditum-projection") or args.projection,
+                "sha256": headers.get("x-auditum-sha256"),
+                "bytes": len(raw),
+                "output_path": str(out_path),
+            }
+        else:
+            result = dict(post_json(args.server, "/akousmata/auditum/export", payload))
     elif args.action == "import-auditum":
         target = args.path or args.query
         if not target:

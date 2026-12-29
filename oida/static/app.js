@@ -203,6 +203,7 @@ const ui = {
   memoryGo: el("memoryGo"),
   memoryList: el("memoryList"),
   memoryAuditumProjection: el("memoryAuditumProjection"),
+  memoryAuditumAudience: el("memoryAuditumAudience"),
   memoryAuditumImport: el("memoryAuditumImport"),
   memoryAuditumFile: el("memoryAuditumFile"),
   memoryAuditumFold: el("memoryAuditumFold"),
@@ -3042,11 +3043,61 @@ ui.newSession.addEventListener("click", async (interaction) => {
 /* ───────────────────────────── memory ───────────────────────────── */
 
 const MAX_AUDITUM_IMPORT_BYTES = 64 * 1024 * 1024;
-const ALLOWED_AUDITUM_PROJECTIONS = new Set(["redacted", "thin", "absent", "full"]);
+const ALLOWED_AUDITUM_PROJECTIONS = new Set(["redacted", "absent", "full"]);
+const ALLOWED_AUDITUM_AUDIENCES = new Set(["", "public", "research", "owner", "local"]);
+let activeMemoryAudioUrls = [];
+let memoryAudioLoadToken = 0;
+let activeAuditumGenesisId = null;
 
 function selectedAuditumProjection() {
   const value = ui.memoryAuditumProjection?.value || "redacted";
   return ALLOWED_AUDITUM_PROJECTIONS.has(value) ? value : "redacted";
+}
+
+function selectedAuditumAudience() {
+  const value = (ui.memoryAuditumAudience?.value || "").trim();
+  return ALLOWED_AUDITUM_AUDIENCES.has(value) ? value : "";
+}
+
+function clearMemoryAudioUrls() {
+  memoryAudioLoadToken += 1;
+  while (activeMemoryAudioUrls.length) {
+    URL.revokeObjectURL(activeMemoryAudioUrls.pop());
+  }
+}
+
+async function loadAuthorizedAudio(container, audioEl, rawUrl, token) {
+  const safeUrl = safeAuditumMediaUrl(rawUrl);
+  if (!safeUrl) return;
+  try {
+    const response = await ownerSession.request(safeUrl);
+    if (!response.ok) {
+      if (token === memoryAudioLoadToken) {
+        const note = document.createElement("p");
+        note.className = "empty-note";
+        note.textContent = `Audio unavailable (HTTP ${response.status}).`;
+        container.appendChild(note);
+        audioEl.remove();
+      }
+      return;
+    }
+    const blob = await response.blob();
+    const blobUrl = URL.createObjectURL(blob);
+    if (token !== memoryAudioLoadToken) {
+      URL.revokeObjectURL(blobUrl);
+      return;
+    }
+    activeMemoryAudioUrls.push(blobUrl);
+    audioEl.src = blobUrl;
+  } catch (error) {
+    if (token === memoryAudioLoadToken) {
+      const note = document.createElement("p");
+      note.className = "empty-note";
+      note.textContent = `Audio unavailable: ${error.message || error}`;
+      container.appendChild(note);
+      audioEl.remove();
+    }
+  }
 }
 
 function downloadBase64Bytes(base64Text, filename, mimeType) {
@@ -3066,7 +3117,11 @@ function downloadBase64Bytes(base64Text, filename, mimeType) {
 
 function safeAuditumMediaUrl(rawUrl) {
   if (typeof rawUrl !== "string") return null;
-  if (rawUrl.startsWith("/akousmata/auditum/") || rawUrl.startsWith("/library/api/auditum/")) {
+  if (
+    rawUrl.startsWith("/akousmata/auditum/") ||
+    rawUrl.startsWith("/library/api/auditum/") ||
+    rawUrl.startsWith("/akousmata/audio/")
+  ) {
     return rawUrl;
   }
   return null;
@@ -3074,14 +3129,17 @@ function safeAuditumMediaUrl(rawUrl) {
 
 async function exportAkousmaAuditum(record) {
   const projection = selectedAuditumProjection();
+  const audience = selectedAuditumAudience();
+  const payload = {
+    akousma_id: record.akousma_id,
+    projection,
+    include_audio: false,
+  };
+  if (audience) payload.media_release_audience = audience;
   const data = await fetchJson("/akousmata/auditum/export", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      akousma_id: record.akousma_id,
-      projection,
-      include_audio: false,
-    }),
+    body: JSON.stringify(payload),
   });
   if (typeof data?.archive_base64 !== "string" || !data.archive_base64) {
     throw new Error("Server did not return an .auditum archive.");
@@ -3139,7 +3197,11 @@ async function importAuditumFile(file) {
   }
   let response;
   try {
-    response = await ownerSession.request("/akousmata/auditum/import", {
+    const audience = selectedAuditumAudience();
+    const importUrl = audience
+      ? `/akousmata/auditum/import?audience=${encodeURIComponent(audience)}`
+      : "/akousmata/auditum/import";
+    response = await ownerSession.request(importUrl, {
       method: "POST",
       headers: { "content-type": "application/vnd.auditum+zip" },
       body: file,
@@ -3177,8 +3239,16 @@ function makeMemoryBlock(kickerText) {
 
 async function openAuditum(genesisId) {
   closeConversation();
+  clearMemoryAudioUrls();
+  const loadToken = memoryAudioLoadToken;
+  activeAuditumGenesisId = genesisId;
+  const audience = selectedAuditumAudience();
+  const inspectUrl = audience
+    ? `/akousmata/auditum/${encodeURIComponent(genesisId)}?audience=${encodeURIComponent(audience)}`
+    : `/akousmata/auditum/${encodeURIComponent(genesisId)}`;
   try {
-    const data = await fetchJson(`/akousmata/auditum/${encodeURIComponent(genesisId)}`);
+    const data = await fetchJson(inspectUrl);
+    if (loadToken !== memoryAudioLoadToken) return;
     akousmataUi.title.textContent = data.akousma_id || data.genesis_id || "Auditum archive";
     akousmataUi.detail.replaceChildren();
 
@@ -3271,8 +3341,8 @@ async function openAuditum(genesisId) {
           const audioEl = document.createElement("audio");
           audioEl.controls = true;
           audioEl.style.width = "100%";
-          audioEl.src = safeUrl;
           mediaBlock.appendChild(audioEl);
+          loadAuthorizedAudio(mediaBlock, audioEl, safeUrl, loadToken);
         }
       });
       akousmataUi.detail.appendChild(mediaBlock);
@@ -3438,6 +3508,13 @@ if (ui.memoryAuditumProjection) {
     if (btn) btn.textContent = `Export .auditum (${selectedAuditumProjection()})`;
   });
 }
+if (ui.memoryAuditumAudience) {
+  ui.memoryAuditumAudience.addEventListener("change", () => {
+    if (akousmataUi.modal && !akousmataUi.modal.hidden && activeAuditumGenesisId) {
+      openAuditum(activeAuditumGenesisId);
+    }
+  });
+}
 if (ui.memoryAuditumImport && ui.memoryAuditumFile) {
   ui.memoryAuditumImport.addEventListener("click", () => ui.memoryAuditumFile.click());
   ui.memoryAuditumFile.addEventListener("change", async () => {
@@ -3456,20 +3533,25 @@ const akousmataUi = {
 };
 
 function showListeningView() {
+  activeAuditumGenesisId = null;
+  clearMemoryAudioUrls();
   if (akousmataUi.modal) akousmataUi.modal.hidden = true;
   closeConversation();
 }
 
 async function openAkousma(akousmaId) {
   closeConversation();
+  activeAuditumGenesisId = null;
+  clearMemoryAudioUrls();
+  const loadToken = memoryAudioLoadToken;
   try {
     const data = await fetchJson(`/akousmata/records/${encodeURIComponent(akousmaId)}`);
+    if (loadToken !== memoryAudioLoadToken) return;
     const record = data.record;
     akousmataUi.title.textContent = data.summary || akousmaId;
     const rows = [];
     const provenance = record.provenance || {};
     rows.push(`<p class="memory-meta">${escapeHtml(akousmaId)} · ${escapeHtml(provenance.originating_app || "?")} · ${escapeHtml(provenance.origin || "?")} · ${escapeHtml((record.created_at || "").slice(0, 16).replace("T", " "))}</p>`);
-    if (data.audio_available) rows.push(`<section class="memory-block"><div class="memory-kicker">Audio</div><audio controls style="width:100%" src="/akousmata/audio/${encodeURIComponent(akousmaId)}"></audio></section>`);
     const listening = record.listening || {};
     for (const namespace of Object.keys(listening).sort()) {
       const entry = listening[namespace];
@@ -3493,6 +3575,17 @@ async function openAkousma(akousmaId) {
       );
     }
     akousmataUi.detail.innerHTML = rows.join("");
+    if (data.audio_available) {
+      const audioSection = makeMemoryBlock("Audio");
+      const audioEl = document.createElement("audio");
+      audioEl.controls = true;
+      audioEl.style.width = "100%";
+      audioSection.appendChild(audioEl);
+      const firstBlock = akousmataUi.detail.querySelector(".memory-block");
+      if (firstBlock) akousmataUi.detail.insertBefore(audioSection, firstBlock);
+      else akousmataUi.detail.appendChild(audioSection);
+      loadAuthorizedAudio(audioSection, audioEl, `/akousmata/audio/${encodeURIComponent(akousmaId)}`, loadToken);
+    }
     const exportBar = document.createElement("div");
     exportBar.className = "memory-actions";
     const exportBtn = document.createElement("button");

@@ -1204,8 +1204,10 @@ def test_covenant_to_auditum_policy_and_unverified_policy_ref_fails_closed(owner
     assert c["media_policy"]["forbid_audio_previews"] is True
     assert c["media_policy"]["require_speech_free"] is True
     assert c["media_policy"]["max_window_ms"] == 15000.0
-    assert c["media_policy"]["quiet_hours_utc"] == [
-        {"start_hour": 22, "start_minute": 0, "end_hour": 6, "end_minute": 0}
+    # Floating local quiet hours must NOT be emitted as quiet_hours_utc!
+    assert "quiet_hours_utc" not in c["media_policy"]
+    assert policy["ext"]["oida.covenant/1"]["local_quiet_hours"] == [
+        {"start": "22:00", "end": "06:00", "timezone": "local"}
     ]
     assert c["feature_policy"]["forbid_reconstructable_features"] is True
     assert c["feature_policy"]["allow_low_res_spectral"] is False
@@ -1230,6 +1232,49 @@ def test_covenant_to_auditum_policy_and_unverified_policy_ref_fails_closed(owner
     fenced_compiled = parse_covenant(fenced).to_auditum_policy()
     expected = auditum.compile_listening_markdown(fenced)
     assert fenced_compiled == expected
+
+    # An explicit fenced policy_id starting with "policy:" must NOT be overwritten.
+    explicit_prefix = (
+        "# outer covenant\n"
+        "covenant: outer-id/1\n\n"
+        "```auditum-policy-v1\n"
+        "policy_id: policy:explicit-name\n"
+        "feature_policy:\n"
+        "  forbid_reconstructable_features: true\n"
+        "```\n"
+    )
+    prefix_compiled = parse_covenant(explicit_prefix).to_auditum_policy()
+    prefix_expected = auditum.compile_listening_markdown(explicit_prefix)
+    assert prefix_compiled == prefix_expected
+    assert prefix_compiled["policy_id"] == "policy:explicit-name"
+
+    # Explicit fixed-offset quiet hours (e.g. Bogota -05:00) convert accurately to UTC
+    # and match runtime refuse_quiet_hours() decisions.
+    import time as _time
+    bogota_cov = parse_covenant("# bogota\n## rules\n- quiet hours: 22:00-06:00 -05:00\n")
+    bogota_pol = bogota_cov.to_auditum_policy()["policy"]
+    assert bogota_pol["constraints"]["media_policy"]["quiet_hours_utc"] == [
+        {"start_hour": 3, "start_minute": 0, "end_hour": 11, "end_minute": 0}
+    ]
+    from oida.covenant import CovenantEngine
+    enforcer = auditum.PolicyEnforcer([bogota_pol])
+    bogota_engine = CovenantEngine(bogota_cov)
+    # 08:00Z == 03:00 in Bogota (-05:00) -> inside quiet hours!
+    t_03_bog = _time.struct_time((2026, 12, 29, 8, 0, 0, 1, 363, 0))
+    assert not enforcer.check_input_window(occurred_at="2026-12-29T08:00:00Z")["allowed"]
+    with patch("time.mktime", lambda s: 1798531200):  # 2026-12-29T08:00:00Z
+        assert bogota_engine.refuse_quiet_hours(now=t_03_bog) is not None
+    # 23:00Z == 18:00 in Bogota (-05:00) -> outside quiet hours!
+    t_18_bog = _time.struct_time((2026, 12, 28, 23, 0, 0, 0, 362, 0))
+    assert enforcer.check_input_window(occurred_at="2026-12-28T23:00:00Z")["allowed"]
+    with patch("time.mktime", lambda s: 1798498800):  # 2026-12-28T23:00:00Z
+        assert bogota_engine.refuse_quiet_hours(now=t_18_bog) is None
+
+    # Bogota local TZ floating quiet hours are never converted as UTC.
+    bogota_floating = parse_covenant("# bogota floating\n## rules\n- quiet hours: 22:00-06:00\n")
+    floating_pol = bogota_floating.to_auditum_policy()["policy"]
+    assert "quiet_hours_utc" not in floating_pol["constraints"].get("media_policy", {})
+    assert auditum.PolicyEnforcer([floating_pol]).check_input_window(occurred_at="2026-12-28T23:00:00Z")["allowed"]
 
     # Unmatched historical policy_ref MUST fail closed on non-local export and offer.
     with akousma.AkousmataStore() as store:
@@ -1442,6 +1487,63 @@ def test_reconstructability_gate_respects_low_res_spectral_and_non_invertible(ow
         assert "low_res_spectral" in denied.text
 
 
+@pytest.mark.parametrize("state", ["low_res_spectral", "non_invertible_summary"])
+def test_reconstructability_gate_accepts_pathless_feature_refs(owner, tmp_path, state):
+    from auditum.tensors import encode_tensor
+
+    bundle, _, _ = auditum.init_bundle(tmp_path / f"pathless-{state}", subject=state, projection="full")
+    if state == "low_res_spectral":
+        blob = encode_tensor([[0.1, 0.2, 0.3, 0.4]], [1, 4], "float32")
+        fsha = hashlib.sha256(blob).hexdigest()
+        ext = "f32"
+        fref = {
+            "sha256": fsha,
+            "mime": "application/octet-stream",
+            "kind": "mel_coarse",
+            "dtype": "float32",
+            "representation_class": "spectral_tensor",
+            "reconstructability": "low_res_spectral",
+            "tensor": {"shape": [1, 4], "layout": "c_contiguous_le", "axes": ["frame", "mel_bin"]},
+            "spectral": {"transform": "mel", "phase_preserved": False, "n_bins": 4, "sample_rate_hz": 16000},
+        }
+    else:
+        blob = auditum.encode_embedding_f32([0.5, 0.5, 0.5, 0.5])
+        fsha = hashlib.sha256(blob).hexdigest()
+        ext = "f32"
+        fref = {
+            "sha256": fsha,
+            "mime": auditum.EMBEDDING_MIME,
+            "kind": "embedding",
+            "dtype": "float32",
+            "reconstructability": "non_invertible_summary",
+            "embedding_space": {
+                "model": "test-enc", "revision": "a" * 40,
+                "preprocessing_sha256": "b" * 64, "dimensions": 4,
+                "pooling": "mean", "metric": "cosine",
+            },
+        }
+    auditum.append_layer(
+        bundle,
+        {
+            "kind": "observation",
+            "listener": {"type": "model", "id": "test-listener"},
+            "time_basis": "unanchored",
+            "tiers": [],
+            "feature_refs": [fref],
+        },
+        features=[(blob, ext, fref["mime"])],
+    )
+    archive = auditum.pack(bundle, tmp_path / f"pathless-{state}.auditum")
+    assert auditum.verify(archive).ok
+    assert owner.put("/covenant", json=dict(name="no-raw", text="- do not retain: raw audio", activate=True)).is_success
+    res = owner.post(
+        "/akousmata/auditum/import",
+        content=archive.read_bytes(),
+        headers={"Content-Type": "application/vnd.auditum+zip"},
+    )
+    assert res.status_code == 200, res.text
+
+
 def test_mounted_auditum_media_route_audience_forwarding_and_range(owner, tmp_path):
     wav = _make_wav_bytes(1600)
     with akousma.AkousmataStore(tmp_path / "source") as source:
@@ -1546,12 +1648,16 @@ def test_capabilities_advertise_auditum_draft3(owner):
     assert exch["default_projection"] == "redacted"
     assert exch["policy_schema"] == "auditum.policy/1"
     assert exch["reconstructability_gate"] is True
+    assert exch["projections"] == ["full", "redacted", "absent"]
+    assert "thin" not in exch["projections"]
     assert exch["endpoints"]["media"] == "/akousmata/auditum/{genesis_id}/media/{media_id}"
 
     gw = owner.get("/gateway").json()
     assert gw["components"]["auditum"]["spec_version"] == "v1.0-draft3"
     assert gw["components"]["auditum"]["package_version"] == "0.3.0"
     assert gw["components"]["auditum"]["media_type"] == "application/vnd.auditum+zip"
+    assert gw["auditum"]["projections"] == ["full", "redacted", "absent"]
+    assert "thin" not in gw["auditum"]["projections"]
     assert gw["auditum"]["reconstructability_gate"] is True
 
 
@@ -1567,12 +1673,20 @@ def test_memory_cli_auditum_commands(owner, tmp_path, monkeypatch, capsys):
         assert resp.status_code == 200, resp.text
         return resp.json()
 
+    def fake_post_bytes(server, endpoint, payload, *, accept="application/vnd.auditum+zip", timeout=600, max_response_bytes=64 * 1024 * 1024):
+        resp = owner.post(endpoint, json=payload, headers={"Accept": accept})
+        assert resp.status_code == 200, resp.text
+        assert resp.headers["content-type"].startswith("application/vnd.auditum+zip")
+        assert len(resp.content) <= max_response_bytes
+        return resp.content, {k.lower(): v for k, v in resp.headers.items()}
+
     def fake_get(server, endpoint, timeout=120):
         resp = owner.get(endpoint)
         assert resp.status_code == 200, resp.text
         return resp.json()
 
     monkeypatch.setattr(akoe_cli, "post_json", fake_post)
+    monkeypatch.setattr(akoe_cli, "post_bytes", fake_post_bytes)
     monkeypatch.setattr(akoe_cli, "get_json", fake_get)
 
     out_file = tmp_path / "cli-export.auditum"
@@ -1616,6 +1730,43 @@ def test_memory_cli_auditum_commands(owner, tmp_path, monkeypatch, capsys):
     assert listed["total"] == 1
 
 
+def test_memory_cli_export_auditum_streams_over_12mb_binary(owner, tmp_path, monkeypatch, capsys):
+    from argparse import Namespace
+    from harness import akoe_cli
+
+    big_wav = b"RIFF" + (12 * 1024 * 1024 + 4096).to_bytes(4, "little") + b"WAVE" + (b"\x00" * (12 * 1024 * 1024 + 4092))
+    with akousma.AkousmataStore() as store:
+        uri = store.put_audio(big_wav, ext="wav")
+        rec = akousma.new_akousma(
+            audio={"asset_id": "big_clip", "uri": uri, "content_hash": "sha256:" + hashlib.sha256(big_wav).hexdigest()},
+            originating_app="oida",
+            summary="large binary export",
+        )
+        rec["provenance"]["consent_status"] = "owned"
+        rid = store.put(rec)
+
+    def fake_post_bytes(server, endpoint, payload, *, accept="application/vnd.auditum+zip", timeout=600, max_response_bytes=64 * 1024 * 1024):
+        assert endpoint == "/akousmata/auditum/export?format=binary"
+        resp = owner.post(endpoint, json=payload, headers={"Accept": accept})
+        assert resp.status_code == 200, resp.text
+        assert len(resp.content) > 12 * 1024 * 1024
+        assert len(resp.content) <= max_response_bytes
+        return resp.content, {k.lower(): v for k, v in resp.headers.items()}
+
+    monkeypatch.setattr(akoe_cli, "post_bytes", fake_post_bytes)
+    out_file = tmp_path / "big-export.auditum"
+    akoe_cli.run_memory(Namespace(
+        action="export-auditum", query=rid, akousma_id=None, genesis_id=None, path=None,
+        output=str(out_file), projection="redacted", include_audio=True,
+        audience="research", authority=None, basis=None, verify_signatures=False,
+        import_akousma=False, limit=None, trace_id=None, server="http://127.0.0.1",
+    ))
+    exported = json.loads(capsys.readouterr().out)
+    assert exported["bytes"] > 12 * 1024 * 1024
+    assert out_file.is_file() and out_file.stat().st_size == exported["bytes"]
+    assert auditum.verify(out_file).ok
+
+
 def test_memory_rail_auditum_ui_safe_dom():
     root = Path(__file__).resolve().parents[1]
     html = (root / "oida/static/index.html").read_text(encoding="utf-8")
@@ -1624,20 +1775,27 @@ def test_memory_rail_auditum_ui_safe_dom():
 
     assert 'id="memoryAuditumProjection"' in html
     assert '<option value="redacted" selected>redacted</option>' in html
+    assert '<option value="thin">' not in html
+    assert 'id="memoryAuditumAudience"' in html
     assert 'id="memoryAuditumImport"' in html
     assert 'id="memoryAuditumFile"' in html
     assert 'id="memoryAuditumList"' in html
-    assert "/static/app.js?v=32" in html
-    assert "/static/owner.js?v=32" in html
-    assert "/static/styles.css?v=32" in html
+    assert "/static/app.js?v=33" in html
+    assert "/static/owner.js?v=33" in html
+    assert "/static/styles.css?v=33" in html
 
     assert "Array.isArray(result.records)" in js
     assert '["auditum", "Export .auditum"]' in js
     assert "application/vnd.auditum+zip" in js
+    assert "loadAuthorizedAudio" in js
+    assert "URL.createObjectURL(blob)" in js
+    assert "URL.revokeObjectURL" in js
+    assert 'new Set(["redacted", "absent", "full"])' in js
     assert "workspaceBoundRead" in owner_js
     assert '"/akousmata/auditum"' in owner_js
+    assert '"/akousmata/audio/"' in owner_js
 
-    for fn_name in ("exportAkousmaAuditum", "refreshAuditums", "importAuditumFile", "openAuditum"):
+    for fn_name in ("exportAkousmaAuditum", "refreshAuditums", "importAuditumFile", "openAuditum", "loadAuthorizedAudio"):
         start = js.index(f"function {fn_name}(")
         end = js.index("\nasync function ", start + 1) if "\nasync function " in js[start + 1:] else js.index("\nfunction ", start + 1)
         body = js[start:end]

@@ -57,6 +57,7 @@ the bridge addressed to humans and to future machines.
 """
 from __future__ import annotations
 
+import calendar
 import json
 import math
 import os
@@ -65,6 +66,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -149,6 +151,46 @@ _SECTION_ALIASES = {
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _POLICY_FENCE_RE = re.compile(r"^`{3,}\s*(?:auditum-policy-v1|listening-controls-v1)\s*$", re.MULTILINE)
+_QUIET_TZ_RE = re.compile(r"^(UTC|Z|(?:UTC\s*)?([+-])([01]\d|2[0-3]):?([0-5]\d))$", re.IGNORECASE)
+
+
+def _fence_declares_policy_id(raw_text: str) -> bool:
+    """True when the fenced policy block explicitly declares policy_id/id/profile_id."""
+    lines = raw_text.splitlines()
+    active_len = 0
+    body: list[str] = []
+    for idx, line in enumerate(lines):
+        stripped = line[1:] if (idx == 0 and line.startswith("\ufeff")) else line
+        if active_len:
+            cm = re.fullmatch(r"(`{3,})\s*", stripped)
+            if cm and len(cm.group(1)) >= active_len:
+                break
+            body.append(stripped)
+            continue
+        om = re.fullmatch(r"(`{3,})\s*(?:auditum-policy-v1|listening-controls-v1)\s*", stripped)
+        if om:
+            active_len = len(om.group(1))
+    content = "\n".join(body).strip()
+    if not content:
+        return False
+    if content.startswith("{"):
+        try:
+            parsed = json.loads(content)
+        except json.JSONDecodeError:
+            return False
+        return isinstance(parsed, dict) and any(k in parsed for k in ("policy_id", "id", "profile_id"))
+    return bool(re.search(r"^(?:policy_id|id|profile_id)\s*:", content, re.MULTILINE))
+
+
+def _quiet_hours_to_utc(sh: int, sm: int, eh: int, em: int, offset_minutes: int) -> dict[str, int]:
+    start_utc = (sh * 60 + sm - offset_minutes) % 1440
+    end_utc = (eh * 60 + em - offset_minutes) % 1440
+    return {
+        "start_hour": start_utc // 60,
+        "start_minute": start_utc % 60,
+        "end_hour": end_utc // 60,
+        "end_minute": end_utc % 60,
+    }
 
 
 @dataclass
@@ -205,7 +247,8 @@ class Covenant:
 
         if isinstance(self.raw_text, str) and _POLICY_FENCE_RE.search(self.raw_text):
             compiled = auditum.compile_listening_markdown(self.raw_text)
-            if compiled["policy_id"].startswith("policy:") and self.id:
+            auto_pid = f"policy:{compiled['source_document_sha256'][:16]}"
+            if compiled["policy_id"] == auto_pid and self.id and not _fence_declares_policy_id(self.raw_text):
                 compiled = auditum.compile_listening_markdown(self.raw_text, policy_id=self.id[:256])
             return compiled
 
@@ -224,7 +267,8 @@ class Covenant:
             "forbid_silent_omission": True,
         }
         window_caps: list[float] = []
-        quiet_ranges: list[dict[str, int]] = []
+        quiet_ranges_utc: list[dict[str, int]] = []
+        local_quiet_ranges: list[dict[str, str]] = []
         coarsen_kms: list[float] = []
 
         for rule in self.rules:
@@ -289,17 +333,23 @@ class Covenant:
                     eh, em = (int(part) for part in str(args.get("end")).split(":"))
                 except (TypeError, ValueError):
                     continue
-                if 0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= em <= 59 and (0 <= eh <= 23 or (eh == 24 and em == 0)):
-                    quiet_ranges.append(
-                        {"start_hour": sh, "start_minute": sm, "end_hour": eh, "end_minute": em}
+                if not (0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= em <= 59 and (0 <= eh <= 23 or (eh == 24 and em == 0))):
+                    continue
+                offset = args.get("utc_offset_minutes")
+                if isinstance(offset, int) and not isinstance(offset, bool):
+                    quiet_ranges_utc.append(_quiet_hours_to_utc(sh, sm, eh, em, offset))
+                else:
+                    # Floating local clock time cannot be represented honestly as quiet_hours_utc.
+                    local_quiet_ranges.append(
+                        {"start": f"{sh:02d}:{sm:02d}", "end": f"{eh:02d}:{em:02d}", "timezone": "local"}
                     )
             elif verb == "require_speech_free_audio":
                 media_policy["require_speech_free"] = True
 
         if window_caps:
             media_policy["max_window_ms"] = min(window_caps) * 1000.0
-        if quiet_ranges:
-            media_policy["quiet_hours_utc"] = quiet_ranges
+        if quiet_ranges_utc:
+            media_policy["quiet_hours_utc"] = quiet_ranges_utc
         if isolate:
             redaction_policy["isolate_categories"] = sorted(isolate)
         if coarsen_kms:
@@ -324,6 +374,8 @@ class Covenant:
         }
         if self.version:
             policy_doc["policy_version"] = str(self.version)[:64]
+        if local_quiet_ranges:
+            policy_doc["ext"] = {"oida.covenant/1": {"local_quiet_hours": local_quiet_ranges}}
 
         validated = auditum.validate_policy(policy_doc)
         profile_sha = auditum.policy_profile_sha256(validated)
@@ -405,7 +457,22 @@ def _parse_rule(line: str) -> dict[str, Any] | None:
         match = re.search(r"([0-2]?\d:[0-5]\d)\s*[-–a]+\s*([0-2]?\d:[0-5]\d)", rest)
         if not match:
             return None
-        rule["args"] = {"start": match.group(1), "end": match.group(2)}
+        args: dict[str, Any] = {"start": match.group(1), "end": match.group(2)}
+        tail = rest[match.end():].strip()
+        if tail:
+            tz_match = _QUIET_TZ_RE.fullmatch(tail)
+            if not tz_match:
+                return None
+            if tz_match.group(1).upper() in ("UTC", "Z"):
+                args["utc_offset_minutes"] = 0
+                args["timezone"] = "UTC"
+            else:
+                sign = -1 if tz_match.group(2) == "-" else 1
+                hh = int(tz_match.group(3))
+                mm = int(tz_match.group(4))
+                args["utc_offset_minutes"] = sign * (hh * 60 + mm)
+                args["timezone"] = f"{tz_match.group(2)}{hh:02d}:{mm:02d}"
+        rule["args"] = args
     elif verb == "max_window":
         match = re.search(
             r"(?<![0-9.])([0-9]{1,7}(?:\.[0-9]{1,6})?)(?![0-9.])\s*s?",
@@ -520,8 +587,9 @@ class CovenantEngine:
         return None
 
     def refuse_quiet_hours(self, *, now: time.struct_time | None = None) -> str | None:
-        moment = now or time.localtime()
-        minutes = moment.tm_hour * 60 + moment.tm_min
+        local_moment = now or time.localtime()
+        local_minutes = local_moment.tm_hour * 60 + local_moment.tm_min
+        utc_now: datetime | None = None
         for rule in self.covenant.rules_for("quiet_hours"):
             args = rule.get("args", {})
             try:
@@ -529,6 +597,21 @@ class CovenantEngine:
                 eh, em = (int(part) for part in str(args.get("end")).split(":"))
             except (TypeError, ValueError):
                 continue
+            offset = args.get("utc_offset_minutes")
+            if isinstance(offset, int) and not isinstance(offset, bool):
+                if utc_now is None:
+                    if now is None:
+                        utc_now = datetime.now(timezone.utc)
+                    elif getattr(now, "tm_gmtoff", None) is not None:
+                        utc_now = datetime.fromtimestamp(
+                            calendar.timegm(now) - now.tm_gmtoff, timezone.utc
+                        )
+                    else:
+                        utc_now = datetime.fromtimestamp(time.mktime(now), timezone.utc)
+                shifted = utc_now + timedelta(minutes=offset)
+                minutes = shifted.hour * 60 + shifted.minute
+            else:
+                minutes = local_minutes
             start, end = sh * 60 + sm, eh * 60 + em
             inside = start <= minutes < end if start <= end else (minutes >= start or minutes < end)
             if inside:
