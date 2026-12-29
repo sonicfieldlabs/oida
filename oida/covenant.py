@@ -57,6 +57,7 @@ the bridge addressed to humans and to future machines.
 """
 from __future__ import annotations
 
+import calendar
 import json
 import math
 import os
@@ -65,6 +66,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -126,12 +128,18 @@ _ASPECT_ALIASES = {
     "music identity": "song-identity", "canción": "song-identity", "cancion": "song-identity",
     "events": "events", "eventos": "events",
     "spectral detail": "spectral-detail", "spectral-detail": "spectral-detail", "features": "spectral-detail", "espectro": "spectral-detail",
+    "low-res spectral": "low-res-spectral", "low-res-spectral": "low-res-spectral",
+    "low res spectral": "low-res-spectral", "low_res_spectral": "low-res-spectral",
+    "espectro de baja resolución": "low-res-spectral", "espectro de baja resolucion": "low-res-spectral",
 }
 
 _RETAIN_ALIASES = {
     "raw audio": "raw-audio", "raw-audio": "raw-audio", "audio": "raw-audio", "audio crudo": "raw-audio",
     "memory": "memory", "memories": "memory", "memoria": "memory", "memorias": "memory",
     "location": "location", "lugar": "location", "ubicación": "location", "ubicacion": "location",
+    "low-res spectral": "low-res-spectral", "low-res-spectral": "low-res-spectral",
+    "low res spectral": "low-res-spectral", "low_res_spectral": "low-res-spectral",
+    "espectro de baja resolución": "low-res-spectral", "espectro de baja resolucion": "low-res-spectral",
 }
 
 _SECTION_ALIASES = {
@@ -139,6 +147,50 @@ _SECTION_ALIASES = {
     "commitments": "commitments", "compromisos": "commitments",
     "because": "because", "porque": "because", "por qué": "because", "por que": "because",
 }
+
+
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_POLICY_FENCE_RE = re.compile(r"^`{3,}\s*(?:auditum-policy-v1|listening-controls-v1)\s*$", re.MULTILINE)
+_QUIET_TZ_RE = re.compile(r"^(UTC|Z|(?:UTC\s*)?([+-])([01]\d|2[0-3]):?([0-5]\d))$", re.IGNORECASE)
+
+
+def _fence_declares_policy_id(raw_text: str) -> bool:
+    """True when the fenced policy block explicitly declares policy_id/id/profile_id."""
+    lines = raw_text.splitlines()
+    active_len = 0
+    body: list[str] = []
+    for idx, line in enumerate(lines):
+        stripped = line[1:] if (idx == 0 and line.startswith("\ufeff")) else line
+        if active_len:
+            cm = re.fullmatch(r"(`{3,})\s*", stripped)
+            if cm and len(cm.group(1)) >= active_len:
+                break
+            body.append(stripped)
+            continue
+        om = re.fullmatch(r"(`{3,})\s*(?:auditum-policy-v1|listening-controls-v1)\s*", stripped)
+        if om:
+            active_len = len(om.group(1))
+    content = "\n".join(body).strip()
+    if not content:
+        return False
+    if content.startswith("{"):
+        try:
+            parsed = json.loads(content)
+        except json.JSONDecodeError:
+            return False
+        return isinstance(parsed, dict) and any(k in parsed for k in ("policy_id", "id", "profile_id"))
+    return bool(re.search(r"^(?:policy_id|id|profile_id)\s*:", content, re.MULTILINE))
+
+
+def _quiet_hours_to_utc(sh: int, sm: int, eh: int, em: int, offset_minutes: int) -> dict[str, int]:
+    start_utc = (sh * 60 + sm - offset_minutes) % 1440
+    end_utc = (eh * 60 + em - offset_minutes) % 1440
+    return {
+        "start_hour": start_utc // 60,
+        "start_minute": start_utc % 60,
+        "end_hour": end_utc // 60,
+        "end_minute": end_utc % 60,
+    }
 
 
 @dataclass
@@ -153,6 +205,7 @@ class Covenant:
     commitments: list[str] = field(default_factory=list)
     because: str = ""
     sha256: str = ""
+    raw_text: str | None = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -179,6 +232,169 @@ class Covenant:
 
     def rules_for(self, verb: str) -> list[dict[str, Any]]:
         return [rule for rule in self.rules if rule.get("verb") == verb]
+
+    def to_auditum_policy(self) -> dict[str, Any]:
+        """Compile this covenant into a schema-valid ``auditum.policy/1`` bundle.
+
+        If the original markdown carries an explicit ``auditum-policy-v1`` or
+        ``listening-controls-v1`` control fence, delegates directly to
+        ``auditum.compile_listening_markdown()``. Otherwise maps executable
+        covenant rules into ``auditum.policy/1`` constraints without emitting
+        raw covenant prose, validates via ``auditum.validate_policy()``, and
+        returns the same wrapper shape as ``compile_listening_markdown()``.
+        """
+        import auditum
+
+        # Auditum ignores the BOM for fence matching but hashes the original UTF-8.
+        if isinstance(self.raw_text, str) and _POLICY_FENCE_RE.search(self.raw_text.removeprefix("\ufeff")):
+            compiled = auditum.compile_listening_markdown(self.raw_text)
+            auto_pid = f"policy:{compiled['source_document_sha256'][:16]}"
+            if compiled["policy_id"] == auto_pid and self.id and not _fence_declares_policy_id(self.raw_text):
+                compiled = auditum.compile_listening_markdown(self.raw_text, policy_id=self.id[:256])
+            return compiled
+
+        source_sha = self.sha256
+        if not _SHA256_RE.fullmatch(source_sha):
+            canonical = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8")
+            source_sha = sha256(canonical).hexdigest()
+
+        forbidden: set[str] = set()
+        isolate: set[str] = set()
+        media_policy: dict[str, Any] = {}
+        feature_policy: dict[str, Any] = {}
+        redaction_policy: dict[str, Any] = {}
+        opacity: dict[str, Any] = {
+            "forbid_policy_prose_in_public_layers": True,
+            "forbid_silent_omission": True,
+        }
+        window_caps: list[float] = []
+        quiet_ranges_utc: list[dict[str, int]] = []
+        local_quiet_ranges: list[dict[str, str]] = []
+        coarsen_kms: list[float] = []
+
+        for rule in self.rules:
+            verb = rule.get("verb")
+            subjects = set(rule.get("subjects") or [])
+            args = rule.get("args") if isinstance(rule.get("args"), dict) else {}
+            if verb == "ignore":
+                if "speech" in subjects:
+                    forbidden.update({"speech_transcript", "speaker_identity", "speaker_biometrics"})
+                    isolate.update({"transcript", "identity", "biometric"})
+            elif verb == "do_not_reveal":
+                if "transcript" in subjects:
+                    forbidden.add("speech_transcript")
+                    isolate.add("transcript")
+                if "speaker-identity" in subjects:
+                    forbidden.add("speaker_identity")
+                    isolate.add("identity")
+                if "affect" in subjects:
+                    forbidden.add("affect")
+                if "location" in subjects:
+                    forbidden.add("exact_location")
+                    isolate.add("location")
+                if "song-identity" in subjects:
+                    forbidden.add("song_identity")
+                if "events" in subjects:
+                    forbidden.add("raw_events")
+                if "spectral-detail" in subjects:
+                    forbidden.add("spectral_detail")
+                    feature_policy["allow_low_res_spectral"] = False
+                if "low-res-spectral" in subjects:
+                    feature_policy["allow_low_res_spectral"] = False
+            elif verb == "do_not_retain":
+                if "raw-audio" in subjects:
+                    media_policy["allowed_statuses"] = ["withheld", "absent"]
+                    media_policy["forbid_audio_previews"] = True
+                    forbidden.add("inline_audio")
+                    feature_policy["forbid_reconstructable_features"] = True
+                if "location" in subjects:
+                    forbidden.add("exact_location")
+                    isolate.add("location")
+                if "low-res-spectral" in subjects:
+                    feature_policy["allow_low_res_spectral"] = False
+                if "memory" in subjects:
+                    opacity["coded_silence_default_outcome"] = "refuse"
+            elif verb == "coarsen" and "location" in subjects:
+                try:
+                    km = float(args.get("km", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    km = 0.0
+                if math.isfinite(km) and km >= 0:
+                    coarsen_kms.append(km)
+            elif verb == "max_window":
+                try:
+                    secs = float(args.get("seconds", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    secs = 0.0
+                if math.isfinite(secs) and secs > 0:
+                    window_caps.append(secs)
+            elif verb == "quiet_hours":
+                try:
+                    sh, sm = (int(part) for part in str(args.get("start")).split(":"))
+                    eh, em = (int(part) for part in str(args.get("end")).split(":"))
+                except (TypeError, ValueError):
+                    continue
+                if not (0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= em <= 59 and (0 <= eh <= 23 or (eh == 24 and em == 0))):
+                    continue
+                offset = args.get("utc_offset_minutes")
+                if isinstance(offset, int) and not isinstance(offset, bool):
+                    quiet_ranges_utc.append(_quiet_hours_to_utc(sh, sm, eh, em, offset))
+                elif (sh * 60 + sm) % 1440 == (eh * 60 + em) % 1440:
+                    # Equal endpoints (including 00:00-24:00) denote a full-day quiet
+                    # window in every timezone, so enforce it faithfully in UTC too.
+                    quiet_ranges_utc.append(
+                        {"start_hour": 0, "start_minute": 0, "end_hour": 0, "end_minute": 0}
+                    )
+                    local_quiet_ranges.append(
+                        {"start": f"{sh:02d}:{sm:02d}", "end": f"{eh:02d}:{em:02d}", "timezone": "local"}
+                    )
+                else:
+                    # Floating local clock time cannot be represented honestly as quiet_hours_utc.
+                    local_quiet_ranges.append(
+                        {"start": f"{sh:02d}:{sm:02d}", "end": f"{eh:02d}:{em:02d}", "timezone": "local"}
+                    )
+            elif verb == "require_speech_free_audio":
+                media_policy["require_speech_free"] = True
+
+        if window_caps:
+            media_policy["max_window_ms"] = min(window_caps) * 1000.0
+        if quiet_ranges_utc:
+            media_policy["quiet_hours_utc"] = quiet_ranges_utc
+        if isolate:
+            redaction_policy["isolate_categories"] = sorted(isolate)
+        if coarsen_kms:
+            redaction_policy["location_coarsening_km"] = max(coarsen_kms)
+
+        constraints: dict[str, Any] = {"opacity_and_silence": opacity}
+        if forbidden:
+            constraints["forbidden_extractions"] = sorted(forbidden)
+        if media_policy:
+            constraints["media_policy"] = media_policy
+        if feature_policy:
+            constraints["feature_policy"] = feature_policy
+        if redaction_policy:
+            constraints["redaction_policy"] = redaction_policy
+
+        policy_doc: dict[str, Any] = {
+            "schema": auditum.POLICY_SCHEMA,
+            "policy_id": str(self.id or "covenant")[:256],
+            "source_grammar": "oida-covenant-v1",
+            "source_document_sha256": source_sha,
+            "constraints": constraints,
+        }
+        if self.version:
+            policy_doc["policy_version"] = str(self.version)[:64]
+        if local_quiet_ranges:
+            policy_doc["ext"] = {"oida.covenant/1": {"local_quiet_hours": local_quiet_ranges}}
+
+        validated = auditum.validate_policy(policy_doc)
+        profile_sha = auditum.policy_profile_sha256(validated)
+        return {
+            "policy": validated,
+            "policy_id": validated["policy_id"],
+            "source_document_sha256": validated["source_document_sha256"],
+            "policy_profile_sha256": profile_sha,
+        }
 
 
 def _slugify(value: str) -> str:
@@ -251,7 +467,22 @@ def _parse_rule(line: str) -> dict[str, Any] | None:
         match = re.search(r"([0-2]?\d:[0-5]\d)\s*[-–a]+\s*([0-2]?\d:[0-5]\d)", rest)
         if not match:
             return None
-        rule["args"] = {"start": match.group(1), "end": match.group(2)}
+        args: dict[str, Any] = {"start": match.group(1), "end": match.group(2)}
+        tail = rest[match.end():].strip()
+        if tail:
+            tz_match = _QUIET_TZ_RE.fullmatch(tail)
+            if not tz_match:
+                return None
+            if tz_match.group(1).upper() in ("UTC", "Z"):
+                args["utc_offset_minutes"] = 0
+                args["timezone"] = "UTC"
+            else:
+                sign = -1 if tz_match.group(2) == "-" else 1
+                hh = int(tz_match.group(3))
+                mm = int(tz_match.group(4))
+                args["utc_offset_minutes"] = sign * (hh * 60 + mm)
+                args["timezone"] = f"{tz_match.group(2)}{hh:02d}:{mm:02d}"
+        rule["args"] = args
     elif verb == "max_window":
         match = re.search(
             r"(?<![0-9.])([0-9]{1,7}(?:\.[0-9]{1,6})?)(?![0-9.])\s*s?",
@@ -319,6 +550,7 @@ def parse_covenant(text: str, *, fallback_name: str = "covenant") -> Covenant:
         commitments=commitments,
         because="\n".join(because_lines),
         sha256=sha256(text.encode("utf-8")).hexdigest(),
+        raw_text=text,
     )
 
 
@@ -365,8 +597,9 @@ class CovenantEngine:
         return None
 
     def refuse_quiet_hours(self, *, now: time.struct_time | None = None) -> str | None:
-        moment = now or time.localtime()
-        minutes = moment.tm_hour * 60 + moment.tm_min
+        local_moment = now or time.localtime()
+        local_minutes = local_moment.tm_hour * 60 + local_moment.tm_min
+        utc_now: datetime | None = None
         for rule in self.covenant.rules_for("quiet_hours"):
             args = rule.get("args", {})
             try:
@@ -374,8 +607,24 @@ class CovenantEngine:
                 eh, em = (int(part) for part in str(args.get("end")).split(":"))
             except (TypeError, ValueError):
                 continue
+            offset = args.get("utc_offset_minutes")
+            if isinstance(offset, int) and not isinstance(offset, bool):
+                if utc_now is None:
+                    if now is None:
+                        utc_now = datetime.now(timezone.utc)
+                    elif getattr(now, "tm_gmtoff", None) is not None:
+                        utc_now = datetime.fromtimestamp(
+                            calendar.timegm(now) - now.tm_gmtoff, timezone.utc
+                        )
+                    else:
+                        utc_now = datetime.fromtimestamp(time.mktime(now), timezone.utc)
+                shifted = utc_now + timedelta(minutes=offset)
+                minutes = shifted.hour * 60 + shifted.minute
+            else:
+                minutes = local_minutes
             start, end = sh * 60 + sm, eh * 60 + em
-            inside = start <= minutes < end if start <= end else (minutes >= start or minutes < end)
+            # Auditum defines equal endpoints as a full day of quiet.
+            inside = start <= minutes < end if start < end else (minutes >= start or minutes < end)
             if inside:
                 return str(rule["text"])
         return None
@@ -668,6 +917,10 @@ class CovenantEngine:
     def forbids_spectral_detail(self) -> bool:
         return "spectral-detail" in self._withheld_aspects()
 
+    def forbids_low_res_spectral(self) -> bool:
+        retained = [s for rule in self.covenant.rules_for("do_not_retain") for s in rule.get("subjects", [])]
+        return "low-res-spectral" in self._withheld_aspects() or "low-res-spectral" in retained
+
     # -- the record ------------------------------------------------------------
     def event_block(self, *, rules_applied: list[str], withheld: list[dict[str, Any]]) -> dict[str, Any]:
         block = self.covenant.reference()
@@ -698,7 +951,7 @@ class CovenantStore:
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=".covenant-", suffix=".tmp", dir=str(path.parent))
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
                 handle.write(text)
             os.replace(tmp, path)
         except BaseException:
@@ -721,7 +974,8 @@ class CovenantStore:
     def read(self, name: str) -> str | None:
         with self._lock:
             path = self._path(name)
-            return path.read_text(encoding="utf-8") if path.exists() else None
+            # Preserve line endings and BOM for source hashes and commitment spans.
+            return path.read_bytes().decode("utf-8") if path.exists() else None
 
     def save(self, name: str, text: str) -> Covenant:
         parsed = parse_covenant(text, fallback_name=name)
@@ -765,6 +1019,21 @@ class CovenantStore:
         if text is None:
             return None
         return parse_covenant(text, fallback_name=name)
+
+    def find_matching(self, policy_id: str, policy_sha256: str) -> Covenant | None:
+        """Locate a local covenant matching an archive policy_ref by id and source SHA-256."""
+        with self._lock:
+            active = self.active()
+            if active is not None and active.id == policy_id and active.sha256 == policy_sha256:
+                return active
+            for name in self.list():
+                text = self.read(name)
+                if text is None:
+                    continue
+                parsed = parse_covenant(text, fallback_name=name)
+                if parsed.id == policy_id and parsed.sha256 == policy_sha256:
+                    return parsed
+        return None
 
     def engine(self, *, override_name: str | None = None) -> CovenantEngine | None:
         """The active engine — or one for a named covenant when a request

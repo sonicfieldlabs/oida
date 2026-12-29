@@ -11,6 +11,7 @@ from akousma.record_evolution import next_record_errors
 from akousma.listening_context import listening_context_errors
 from oida.ensemble_runtime import load
 from oida.auditum_retention import AuditumCandidate
+from oida.contracts import AUDITUM_PROJECTIONS, AuditumProjection
 from oida.operation_control import checkpoint
 from oida.owner_journal import canonical
 
@@ -52,7 +53,7 @@ class AuditumOfferRequest(BaseModel):
     recipient_id: str = Field(min_length=1, max_length=256)
     idempotency_key: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,80}$")
     permission_ref: str = Field(min_length=1, max_length=256)
-    projection: Literal["redacted", "thin", "absent", "full"] = "redacted"
+    projection: AuditumProjection = "redacted"
     include_audio: bool = False
     media_release_audience: str | None = Field(default=None, max_length=256)
     media_release_authority: str | None = Field(default=None, max_length=512)
@@ -66,7 +67,7 @@ class AuditumExchangePacket(BaseModel):
     recipient_id: str = Field(min_length=1, max_length=256)
     idempotency_key: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,80}$")
     permission_ref: str = Field(min_length=1, max_length=256)
-    projection: Literal["redacted", "thin", "absent", "full"]
+    projection: AuditumProjection
     genesis_id: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
     source_akousma_id: str = Field(min_length=1, max_length=256)
     source_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -123,7 +124,7 @@ def _verify_exchange_source(packet: AuditumExchangePacket, candidate: AuditumCan
             raise ValueError("Missing media release declaration for this recipient")
 
 
-def exchange_router(operations, journal, preflight):
+def exchange_router(operations, journal, preflight, *, covenant_store=None):
     router = APIRouter()
 
     def validate_permission(record, ref):
@@ -143,6 +144,8 @@ def exchange_router(operations, journal, preflight):
 
     @router.get("/owner/exchange/capabilities")
     def capabilities():
+        import auditum
+
         return dict(
             contract=CONTRACT,
             recipient_id=journal.producer_id,
@@ -150,6 +153,26 @@ def exchange_router(operations, journal, preflight):
             required_contracts=REQUIRED,
             transport="owner_mediated",
             execution="record_transfer_only",
+            auditum=dict(
+                contract=AUDITUM_EXCHANGE_CONTRACT,
+                spec_version="v1.0-draft3",
+                package_version=auditum.__version__,
+                media_type="application/vnd.auditum+zip",
+                projections=list(AUDITUM_PROJECTIONS),
+                default_projection="redacted",
+                policy_schema=auditum.POLICY_SCHEMA,
+                reconstructability_gate=True,
+                endpoints=dict(
+                    offer="/owner/exchange/auditum-offer",
+                    receive="/owner/exchange/auditum-receive",
+                    export="/akousmata/auditum/export",
+                    import_archive="/akousmata/auditum/import",
+                    list="/akousmata/auditum",
+                    inspect="/akousmata/auditum/{genesis_id}",
+                    media="/akousmata/auditum/{genesis_id}/media/{media_id}",
+                    similar="/akousmata/auditum/{genesis_id}/similar",
+                ),
+            ),
         )
 
     @router.post("/owner/exchange/offers")
@@ -322,53 +345,52 @@ def exchange_router(operations, journal, preflight):
         from .listening_bundles import export_projection
 
         preflight("file", None, None, False)
-        store = AkousmataStore()
         try:
-            if not req.permission_ref.strip():
-                raise ValueError("Explicit transfer permission is required")
-            if req.recipient_id == journal.producer_id:
-                raise ValueError("Exchange requires a distinct recipient")
-            record = store.get(req.record_id)
-            if record is None or store.forgotten(req.record_id):
-                raise ValueError(f"Record {req.record_id!r} is missing or forgotten")
-            if record.get("provenance", {}).get("consent_status") == "restricted":
-                raise ValueError(
-                    "A nonrestricted source and explicit transfer permission are required"
+            with AkousmataStore() as store, store.write_transaction():
+                if not req.permission_ref.strip():
+                    raise ValueError("Explicit transfer permission is required")
+                if req.recipient_id == journal.producer_id:
+                    raise ValueError("Exchange requires a distinct recipient")
+                record = store.get(req.record_id)
+                if record is None or store.forgotten(req.record_id):
+                    raise ValueError(f"Record {req.record_id!r} is missing or forgotten")
+                if record.get("provenance", {}).get("consent_status") == "restricted":
+                    raise ValueError(
+                        "A nonrestricted source and explicit transfer permission are required"
+                    )
+                if req.media_release_audience not in (None, req.recipient_id):
+                    raise ValueError("Media audience must match the exchange recipient")
+                exported = export_projection(
+                    store,
+                    req.record_id,
+                    projection=req.projection,
+                    include_audio=req.include_audio,
+                    media_release_audience=req.recipient_id,
+                    media_release_authority=req.media_release_authority,
+                    media_release_basis=req.media_release_basis,
+                    covenant_store=covenant_store,
                 )
-            if req.media_release_audience not in (None, req.recipient_id):
-                raise ValueError("Media audience must match the exchange recipient")
-            exported = export_projection(
-                store,
-                req.record_id,
-                projection=req.projection,
-                include_audio=req.include_audio,
-                media_release_audience=req.recipient_id,
-                media_release_authority=req.media_release_authority,
-                media_release_basis=req.media_release_basis,
-            )
-            raw_bytes = exported["archive_bytes"]
-            packet = AuditumExchangePacket(
-                contract=AUDITUM_EXCHANGE_CONTRACT,
-                sender_id=journal.producer_id,
-                recipient_id=req.recipient_id,
-                idempotency_key=req.idempotency_key,
-                permission_ref=req.permission_ref,
-                projection=exported["projection"],
-                genesis_id=exported["genesis_id"],
-                source_akousma_id=req.record_id,
-                source_sha256=canonical_legacy_sha256(record),
-                archive_sha256=exported["sha256"],
-                archive_base64=base64.b64encode(raw_bytes).decode("ascii"),
-                covenant_content_included=False,
-            )
-            candidate = AuditumCandidate(raw_bytes)
-            preflight("file", None, None, False, auditum_candidate=candidate)
-            _verify_exchange_source(packet, candidate)
-            return packet
+                raw_bytes = exported["archive_bytes"]
+                packet = AuditumExchangePacket(
+                    contract=AUDITUM_EXCHANGE_CONTRACT,
+                    sender_id=journal.producer_id,
+                    recipient_id=req.recipient_id,
+                    idempotency_key=req.idempotency_key,
+                    permission_ref=req.permission_ref,
+                    projection=exported["projection"],
+                    genesis_id=exported["genesis_id"],
+                    source_akousma_id=req.record_id,
+                    source_sha256=canonical_legacy_sha256(record),
+                    archive_sha256=exported["sha256"],
+                    archive_base64=base64.b64encode(raw_bytes).decode("ascii"),
+                    covenant_content_included=False,
+                )
+                candidate = AuditumCandidate(raw_bytes)
+                preflight("file", None, None, False, auditum_candidate=candidate)
+                _verify_exchange_source(packet, candidate)
+                return packet
         except (ValueError, TypeError, KeyError) as exc:
             raise HTTPException(400, str(exc)) from exc
-        finally:
-            store.close()
 
     @router.post("/owner/exchange/auditum-receive")
     def auditum_receive(packet: AuditumExchangePacket):

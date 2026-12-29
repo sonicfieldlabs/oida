@@ -8,6 +8,8 @@ from typing import Any
 from akousmata_app.auditum_io import export_auditum, import_auditum
 from akousmata_app.bundles import export_bundle, import_bundle
 
+from .contracts import validate_auditum_projection
+
 AUDITUM_PASSES_CONTRACT = "oida/auditum-passes/v1"
 
 
@@ -47,13 +49,52 @@ def receive(store, data, *, supported_contracts):
     return import_bundle(store, data, supported_contracts=supported_contracts)
 
 
+def _resolve_governing_policies(
+    store,
+    record_id: str,
+    *,
+    covenant_store=None,
+    explicit_policies: list[Any] | None = None,
+) -> list[Any] | None:
+    if explicit_policies is not None:
+        return list(explicit_policies)
+    if covenant_store is None:
+        return None
+    policies: list[Any] = []
+    seen_profiles: set[str] = set()
+
+    def _add(cov) -> None:
+        compiled = cov.to_auditum_policy()
+        profile_sha = compiled["policy_profile_sha256"]
+        if profile_sha not in seen_profiles:
+            seen_profiles.add(profile_sha)
+            policies.append(compiled)
+
+    record = store.get(record_id)
+    cov_ref = record.get("covenant") if isinstance(record, dict) else None
+    if (
+        isinstance(cov_ref, dict)
+        and isinstance(cov_ref.get("id"), str)
+        and isinstance(cov_ref.get("sha256"), str)
+    ):
+        matched = covenant_store.find_matching(cov_ref["id"], cov_ref["sha256"])
+        if matched is not None:
+            _add(matched)
+    return policies or None
+
+
 def export_projection(
     store, record_id, *, projection, include_audio, media_release_audience=None,
     media_release_authority=None, media_release_basis=None, strip_audiences=None, authority=None,
+    policies: list[Any] | None = None, covenant_store=None,
+    allow_unverified_external_policy: bool = False,
 ):
     """All Oída downloads and handoffs cross the local owner boundary."""
+    validate_auditum_projection(projection)
     if not isinstance(include_audio, bool):
         raise ValueError("include_audio must be a JSON boolean")
+    if not isinstance(allow_unverified_external_policy, bool):
+        raise ValueError("allow_unverified_external_policy must be a JSON boolean")
     for value in (media_release_audience, media_release_authority, media_release_basis, authority):
         if value is not None and (not isinstance(value, str) or not value.strip() or value != value.strip()):
             raise ValueError("Invalid export audience, authority or basis")
@@ -67,11 +108,16 @@ def export_projection(
         or not all(isinstance(item, str) and item.strip() for item in strip_audiences)
     ):
         raise ValueError("strip_audiences must be a list of audience names")
+    effective_policies = _resolve_governing_policies(
+        store, record_id, covenant_store=covenant_store, explicit_policies=policies,
+    )
     return export_auditum(
         store, record_id, projection=projection, include_audio=include_audio,
         local_only=False, media_release_audience=audience,
         media_release_authority=media_release_authority, media_release_basis=media_release_basis,
         strip_audiences=sorted({"owner_local", *(strip_audiences or [])}), authority=authority,
+        policies=effective_policies,
+        allow_unverified_external_policy=allow_unverified_external_policy,
     )
 
 
@@ -86,6 +132,9 @@ def export_auditum_passes(
     media_release_basis: str | None = None,
     strip_audiences: list[str] | None = None,
     authority: str | None = None,
+    policies: list[Any] | None = None,
+    covenant_store=None,
+    allow_unverified_external_policy: bool = False,
 ) -> dict[str, Any]:
     """Export selected retained listening passes as verified ``.auditum`` projections."""
     ids = _resolve_selected_ids(store, selections)
@@ -101,6 +150,9 @@ def export_auditum_passes(
             media_release_basis=media_release_basis,
             strip_audiences=strip_audiences,
             authority=authority,
+            policies=policies,
+            covenant_store=covenant_store,
+            allow_unverified_external_policy=allow_unverified_external_policy,
         )
         raw_bytes = exported.pop("archive_bytes", b"")
         exported["archive_base64"] = base64.b64encode(raw_bytes).decode("ascii")
@@ -121,6 +173,7 @@ def receive_auditum(
     *,
     verify_signatures: bool = False,
     import_akousma: bool = False,
+    audience: str | None = None,
 ) -> dict[str, Any]:
     """Verify and ingest an Auditum Record (SFL profile or external Tier 0)."""
     return import_auditum(
@@ -128,4 +181,5 @@ def receive_auditum(
         data,
         verify_signatures=verify_signatures,
         import_akousma=import_akousma,
+        audience=audience,
     )

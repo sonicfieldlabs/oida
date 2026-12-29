@@ -19,6 +19,7 @@ from oida.retention import may_retain
 from oida.accountable import listening_context_for_report, refusal_outcome
 from oida.akouo_skills import akouo_manifest, route_preset
 from oida.contracts import (
+    AUDITUM_PROJECTIONS,
     AudioDataRef,
     AudioSegment,
     AudioSourceDescriptor,
@@ -43,10 +44,39 @@ SUPPORTED_HOSTS = ("hermes", "codex", "claude", "openclaw", "opencode", "generic
 CLAIM_CATEGORIES = ("heard", "measured", "inferred", "interpreted", "speculative", "undetermined")
 
 
+def _auditum_capability() -> dict[str, Any]:
+    try:
+        import auditum
+
+        return {
+            "spec_version": "v1.0-draft3",
+            "package_version": auditum.__version__,
+            "media_type": "application/vnd.auditum+zip",
+            "projections": list(AUDITUM_PROJECTIONS),
+            "default_projection": "redacted",
+            "policy_schema": auditum.POLICY_SCHEMA,
+            "reconstructability_gate": True,
+            "endpoints": {
+                "export": "/akousmata/auditum/export",
+                "import": "/akousmata/auditum/import",
+                "list": "/akousmata/auditum",
+                "inspect": "/akousmata/auditum/{genesis_id}",
+                "media": "/akousmata/auditum/{genesis_id}/media/{media_id}",
+                "similar": "/akousmata/auditum/{genesis_id}/similar",
+                "exchange_capabilities": "/owner/exchange/capabilities",
+                "exchange_offer": "/owner/exchange/auditum-offer",
+                "exchange_receive": "/owner/exchange/auditum-receive",
+            },
+        }
+    except ImportError:
+        return {"available": False}
+
+
 def gateway_manifest(*, version: str | None = None) -> dict[str, Any]:
     """Describe the stable surface agents should integrate against."""
     version = version or __version__
     akouo = akouo_manifest()
+    auditum_cap = _auditum_capability()
     return {
         "name": "oida",
         "display_name": "oída",
@@ -66,7 +96,14 @@ def gateway_manifest(*, version: str | None = None) -> dict[str, Any]:
             },
             "earworm": {"role": "auditum, event, provenance, and context protocol", "contract": "earworm/v0.7", "akousma_schema": "1.6"},
             "akousmata": {"role": "local accountable-memory store and navigator", "contract": "akousmata/v0.7"},
+            "auditum": {
+                "role": "portable provenance archive",
+                "spec_version": auditum_cap.get("spec_version", "v1.0-draft3"),
+                "media_type": auditum_cap.get("media_type", "application/vnd.auditum+zip"),
+                **({"package_version": auditum_cap["package_version"]} if "package_version" in auditum_cap else {}),
+            },
         },
+        "auditum": auditum_cap,
         "perception_paths": {
             "oida_owned": {
                 "description": "Oída reads a local audio source with its configured engine and DSP.",

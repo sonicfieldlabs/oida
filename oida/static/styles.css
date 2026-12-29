@@ -1852,6 +1852,13 @@ button.tag:hover, button.tag.active { background: var(--sel); color: var(--ink);
 .memory-links a { color: var(--muted); font-size: 12.5px; text-decoration: none; }
 .memory-links a:hover { color: var(--ink); }
 .memory-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 14px; }
+.memory-auditum-controls { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; }
+.memory-auditum-controls .quiet-select { min-width: 0; flex: 1; font-size: 11px; }
+.memory-auditum-controls .pill-button { flex-shrink: 0; white-space: nowrap; }
+.memory-auditum-fold { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 6px; }
+.memory-auditum-fold > summary { cursor: pointer; color: var(--faint); font-size: 10px; letter-spacing: .08em; text-transform: uppercase; margin-bottom: 6px; }
+.memory-detail-list { margin: 0; padding-left: 16px; color: var(--muted); font-size: 12.5px; line-height: 1.5; }
+.memory-detail-mono { font-family: var(--mono); font-size: 11px; word-break: break-all; }
 
 /* Sonogram and frequency energy share one compact visualization surface. */
 .measurement-viz { margin: 8px 0 12px; }

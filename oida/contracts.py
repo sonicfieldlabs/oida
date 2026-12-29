@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 from uuid import uuid4
 
 from oida.dsp import inspect_path
@@ -12,6 +12,13 @@ SourceType = Literal["daw_bus", "live_input", "system_output", "file", "buffer",
 AudioFormat = Literal["pcm_f32", "pcm_i16", "wav", "flac", "mp3", "other"]
 PrivacyMode = Literal["ephemeral", "session", "saved", "incognito"]
 RawAudioPolicy = Literal["not_stored", "temp", "saved", "external_ref"]
+AuditumProjection = Literal["full", "redacted", "absent"]
+AUDITUM_PROJECTIONS = get_args(AuditumProjection)
+
+
+def validate_auditum_projection(projection: str) -> None:
+    if projection not in AUDITUM_PROJECTIONS:
+        raise ValueError(f"projection must be one of {', '.join(AUDITUM_PROJECTIONS)}")
 
 
 @dataclass(frozen=True)

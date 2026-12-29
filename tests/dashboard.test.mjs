@@ -43,7 +43,7 @@ class Element {
   close() { this.open = false; }
 }
 
-function dashboard({hash = "", native = false, read, write, warm, listen, agent} = {}) {
+function dashboard({hash = "", native = false, read, write, warm, listen, agent, auditum, checkOwner} = {}) {
   const owner = {contract:"centaur/owner-identity/v1", owner:"oida", mode:"workspace",
     workspace_id:"fixture", generation:"g1", binding:"a".repeat(64)};
   const identity = {text:"", sha256:"b".repeat(64), document_sha256:"c".repeat(64),
@@ -70,7 +70,8 @@ function dashboard({hash = "", native = false, read, write, warm, listen, agent}
   window.webkit = {messageHandlers:{oidaShell:{postMessage(message) { messages.push(structuredClone(message)); }}}};
   const fetch = async (url, opts) => {
     calls.push({url, ...opts});
-    if (url === "/owner/identity") return reply(owner);
+    if (url === "/owner/identity") return checkOwner ? checkOwner(owner) : reply(owner);
+    if (auditum && url.startsWith("/akousmata/auditum/")) return auditum(url, opts);
     if (agent && (url.startsWith("/agent-listening/") || url.startsWith("/operations/"))) return agent(url, opts);
     if (url === "/listening") {
       if (opts.method === "PUT") return write ? write(opts) : reply({...identity, text:JSON.parse(opts.body).text});
@@ -94,6 +95,106 @@ function dashboard({hash = "", native = false, read, write, warm, listen, agent}
   const run = code => vm.runInContext(code, context);
   return {owner, identity, calls, messages, directions, window, run, elements, ui:run("ui"), state:run("state")};
 }
+
+test("switching audience during the initial inspection never fetches the old audience's media", async () => {
+  const pending = [];
+  const d = dashboard({auditum:(url, {signal}) => new Promise(resolve => pending.push({url, signal, resolve}))});
+  await flush();
+  const audience = d.ui.memoryAuditumAudience;
+  audience.value = "owner";
+  const initial = d.run('openAuditum("first")');
+  await flush();
+  audience.value = "public";
+  await audience.fire("change");
+  await flush();
+  assert.deepEqual(pending.map(r => r.url), [
+    "/akousmata/auditum/first?audience=owner", "/akousmata/auditum/first?audience=public",
+  ]);
+  assert.equal(pending[0].signal.aborted, true);
+  const archive = name => reply({akousma_id:name, media:[
+    {playable:true, media_url:"/akousmata/auditum/first/media/clip?audience=" + name},
+  ]});
+  pending[1].resolve(archive("public"));
+  await flush();
+  pending[0].resolve(archive("owner"));
+  await initial;
+  await flush();
+  assert.deepEqual(pending.slice(2).map(r => r.url), ["/akousmata/auditum/first/media/clip?audience=public"]);
+  assert.equal(d.elements.akousmataTitle.textContent, "public");
+
+  const media = d.elements.akousmataDetail.children.at(-1);
+  const audio = media.children.at(-1);
+  audience.value = "research";
+  await audience.fire("change");
+  await flush();
+  assert.equal(pending[2].signal.aborted, true);
+  assert.equal(pending[3].url, "/akousmata/auditum/first?audience=research");
+  pending[3].resolve(reply({akousma_id:"research"}));
+  pending[2].resolve(new Response("late audio"));
+  await flush();
+  assert.equal(audio.src, undefined);
+  assert.equal(d.elements.akousmataTitle.textContent, "research");
+});
+
+test("switching audience during media owner verification cancels the queued fetch", async () => {
+  let waitForOwner = false, release;
+  const d = dashboard({
+    checkOwner:owner => waitForOwner ? new Promise(resolve => {
+      release = () => resolve(reply(owner));
+    }) : reply(owner),
+    auditum:url => {
+      if (url.endsWith("?audience=owner")) {
+        waitForOwner = true;
+        return reply({media:[{playable:true, media_url:"/akousmata/auditum/a/media/clip"}]});
+      }
+      return reply({akousma_id:"public"});
+    },
+  });
+  await flush();
+  d.ui.memoryAuditumAudience.value = "owner";
+  await d.run('openAuditum("a")');
+  d.ui.memoryAuditumAudience.value = "public";
+  await d.ui.memoryAuditumAudience.fire("change");
+  release();
+  await flush();
+  assert.equal(d.calls.some(c => c.url.includes("/media/")), false);
+  assert.equal(d.elements.akousmataTitle.textContent, "public");
+});
+
+test("late archive and media errors cannot replace a newer archive or reopen a closed view", async () => {
+  const pending = [];
+  const d = dashboard({auditum:(url, {signal}) => new Promise((resolve, reject) => {
+    pending.push({signal, resolve, reject});
+  })});
+  await flush();
+  const first = d.run('openAuditum("first")');
+  await flush();
+  const second = d.run('openAuditum("second")');
+  await flush();
+  pending[1].resolve(reply({akousma_id:"second", media:[
+    {playable:true, media_url:"/akousmata/auditum/second/media/clip"},
+  ]}));
+  await second;
+  await flush();
+  const media = d.elements.akousmataDetail.children.at(-1);
+  const count = media.children.length;
+  pending[0].reject(new Error("late inspection"));
+  await first;
+  assert.equal(d.elements.akousmataTitle.textContent, "second");
+  const third = d.run('openAuditum("third")');
+  await flush();
+  d.run("showListeningView()");
+  pending[2].reject(new Error("late media"));
+  pending[3].reject(new Error("closed inspection"));
+  await third;
+  await flush();
+  assert.equal(media.children.length, count);
+  assert.equal(d.elements.akousmataModal.hidden, true);
+  assert.equal(pending[3].signal.aborted, true);
+  await d.ui.memoryAuditumAudience.fire("change");
+  await flush();
+  assert.equal(pending.length, 4);
+});
 
 test("initial deep link, loading guard and truncated read-only preview with full path", async () => {
   let finish;

@@ -122,3 +122,52 @@ class AuditumCandidate:
             _retained_fields(bridge._decode_akousma(self.container), targets)
             _retained_fields(bridge._extract_overlays_from_layers(layers, disclosures), targets)
         return frozenset(targets)
+
+    @cached_property
+    def reconstructability_states(self) -> frozenset[str]:
+        """Resolve effective 5-state reconstructability for every feature ref and blob."""
+        import auditum
+
+        manifest = self.container.manifest
+        layers, _ = self.layers_and_disclosures
+        states: set[str] = set()
+        referenced_paths: set[str] = set()
+        referenced_shas: set[str] = set()
+
+        for layer in layers.values():
+            raw_refs = layer.get("feature_refs")
+            if not isinstance(raw_refs, list):
+                continue
+            for fref in raw_refs:
+                if not isinstance(fref, dict):
+                    states.add("unknown")
+                    continue
+                if isinstance(fref.get("path"), str):
+                    referenced_paths.add(fref["path"])
+                elif isinstance(fref.get("sha256"), str):
+                    referenced_shas.add(fref["sha256"].removeprefix("sha256:").lower())
+                try:
+                    states.add(auditum.effective_reconstructability(fref))
+                except auditum.AuditumError:
+                    states.add("unknown")
+
+        for path, entry in manifest["entries"].items():
+            if entry.get("role") != "feature":
+                continue
+            entry_sha = str(entry.get("sha256") or "").lower()
+            if path not in referenced_paths and entry_sha not in referenced_shas:
+                states.add("unknown")
+
+        return frozenset(states)
+
+    @cached_property
+    def has_spectral_features(self) -> bool:
+        """True when any layer references a spectral tensor or spectral descriptor."""
+        layers, _ = self.layers_and_disclosures
+        for layer in layers.values():
+            for fref in layer.get("feature_refs") or []:
+                if isinstance(fref, dict) and (
+                    fref.get("representation_class") == "spectral_tensor" or "spectral" in fref
+                ):
+                    return True
+        return False

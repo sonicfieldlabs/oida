@@ -202,6 +202,12 @@ const ui = {
   memorySearch: el("memorySearch"),
   memoryGo: el("memoryGo"),
   memoryList: el("memoryList"),
+  memoryAuditumProjection: el("memoryAuditumProjection"),
+  memoryAuditumAudience: el("memoryAuditumAudience"),
+  memoryAuditumImport: el("memoryAuditumImport"),
+  memoryAuditumFile: el("memoryAuditumFile"),
+  memoryAuditumFold: el("memoryAuditumFold"),
+  memoryAuditumList: el("memoryAuditumList"),
   listenProgress: el("listenProgress"),
   listenProgressFill: el("listenProgressFill"),
   listenPhaseText: el("listenPhaseText"),
@@ -250,7 +256,7 @@ async function fetchJson(url, options) {
   try {
     response = await ownerSession.request(url, options);
   } catch (error) {
-    logActivity(`${options?.method || "GET"} ${url} — ${error.message}`, "error");
+    if (!options?.signal?.aborted) logActivity(`${options?.method || "GET"} ${url} — ${error.message}`, "error");
     throw error;
   }
   if (!response.ok) {
@@ -264,7 +270,7 @@ async function fetchJson(url, options) {
     } catch (_) { /* keep status */ }
     const error = new Error(detail);
     error.status = response.status;
-    logActivity(`${options?.method || "GET"} ${url} — ${response.status} ${detail}`, "error");
+    if (!options?.signal?.aborted) logActivity(`${options?.method || "GET"} ${url} — ${response.status} ${detail}`, "error");
     throw error;
   }
   const result = await response.json();
@@ -2362,9 +2368,10 @@ function renderBreakdown(groups, event) {
 
 async function openRelatedTrace(traceId) {
   if (!traceId) return;
-  closeConversation();
+  const view = beginMemoryView("Loading related listening…");
   try {
-    const data = await fetchJson(`/memory/trace/${encodeURIComponent(traceId)}`);
+    const data = await fetchJson(`/memory/trace/${encodeURIComponent(traceId)}`, {signal: view.controller.signal});
+    if (!isCurrentMemoryView(view)) return;
     const trace = data.trace || {};
     const short = trace.summaries?.short || trace.summaries?.detailed || "No written summary.";
     akousmataUi.title.textContent = trace.title || "Related listening";
@@ -2373,11 +2380,10 @@ async function openRelatedTrace(traceId) {
       `<section class="memory-block"><div class="memory-kicker">Listening</div><p>${escapeHtml(short)}</p></section>`,
       (trace.tags || []).length ? `<section class="memory-block"><div class="memory-kicker">Tags</div><p>${trace.tags.map((tag) => `#${escapeHtml(tag)}`).join(" · ")}</p></section>` : "",
     ].join("");
-    akousmataUi.modal.hidden = false;
   } catch (error) {
+    if (!isCurrentMemoryView(view)) return;
     akousmataUi.title.textContent = "Related listening unavailable";
     akousmataUi.detail.innerHTML = `<p class="empty-note">${escapeHtml(error.message)}</p>`;
-    akousmataUi.modal.hidden = false;
   }
 }
 
@@ -3036,6 +3042,337 @@ ui.newSession.addEventListener("click", async (interaction) => {
 
 /* ───────────────────────────── memory ───────────────────────────── */
 
+const MAX_AUDITUM_IMPORT_BYTES = 64 * 1024 * 1024;
+const ALLOWED_AUDITUM_PROJECTIONS = new Set(["redacted", "absent", "full"]);
+const ALLOWED_AUDITUM_AUDIENCES = new Set(["", "public", "research", "owner", "local"]);
+let memoryViewToken = 0;
+let activeMemoryView = null;
+
+function selectedAuditumProjection() {
+  const value = ui.memoryAuditumProjection?.value || "redacted";
+  return ALLOWED_AUDITUM_PROJECTIONS.has(value) ? value : "redacted";
+}
+
+function selectedAuditumAudience() {
+  const value = (ui.memoryAuditumAudience?.value || "").trim();
+  return ALLOWED_AUDITUM_AUDIENCES.has(value) ? value : "";
+}
+
+function closeMemoryView() {
+  if (akousmataUi.modal) akousmataUi.modal.hidden = true;
+  if (!activeMemoryView) return;
+  activeMemoryView.controller.abort();
+  akousmataUi.detail.querySelectorAll("audio").forEach(audio => audio.pause());
+  akousmataUi.detail.replaceChildren();
+  activeMemoryView.audioUrls.forEach(url => URL.revokeObjectURL(url));
+  activeMemoryView = null;
+}
+
+function beginMemoryView(title, genesisId = null) {
+  closeConversation();
+  closeMemoryView();
+  activeMemoryView = {
+    token: ++memoryViewToken,
+    genesisId,
+    audience: genesisId ? selectedAuditumAudience() : null,
+    controller: new AbortController(),
+    audioUrls: [],
+  };
+  // The audience selector must be live even while the first inspection is pending.
+  akousmataUi.title.textContent = title;
+  akousmataUi.modal.hidden = false;
+  return activeMemoryView;
+}
+
+function isCurrentMemoryView(view) {
+  return view.token === activeMemoryView?.token && !akousmataUi.modal.hidden &&
+    (view.audience === null || view.audience === selectedAuditumAudience());
+}
+
+async function loadAuthorizedAudio(container, audioEl, rawUrl, view) {
+  const safeUrl = safeAuditumMediaUrl(rawUrl);
+  if (!safeUrl || !isCurrentMemoryView(view)) return;
+  try {
+    const response = await ownerSession.request(safeUrl, {signal: view.controller.signal});
+    if (!isCurrentMemoryView(view)) return;
+    if (!response.ok) {
+      const note = document.createElement("p");
+      note.className = "empty-note";
+      note.textContent = `Audio unavailable (HTTP ${response.status}).`;
+      container.appendChild(note);
+      audioEl.remove();
+      return;
+    }
+    const blob = await response.blob();
+    if (!isCurrentMemoryView(view)) return;
+    const blobUrl = URL.createObjectURL(blob);
+    view.audioUrls.push(blobUrl);
+    audioEl.src = blobUrl;
+  } catch (error) {
+    if (!isCurrentMemoryView(view)) return;
+    const note = document.createElement("p");
+    note.className = "empty-note";
+    note.textContent = `Audio unavailable: ${error.message || error}`;
+    container.appendChild(note);
+    audioEl.remove();
+  }
+}
+
+function downloadBase64Bytes(base64Text, filename, mimeType) {
+  const binary = atob(base64Text);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  const blob = new Blob([bytes], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function safeAuditumMediaUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return null;
+  if (
+    rawUrl.startsWith("/akousmata/auditum/") ||
+    rawUrl.startsWith("/library/api/auditum/") ||
+    rawUrl.startsWith("/akousmata/audio/")
+  ) {
+    return rawUrl;
+  }
+  return null;
+}
+
+async function exportAkousmaAuditum(record) {
+  const projection = selectedAuditumProjection();
+  const audience = selectedAuditumAudience();
+  const payload = {
+    akousma_id: record.akousma_id,
+    projection,
+    include_audio: false,
+  };
+  if (audience) payload.media_release_audience = audience;
+  const data = await fetchJson("/akousmata/auditum/export", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (typeof data?.archive_base64 !== "string" || !data.archive_base64) {
+    throw new Error("Server did not return an .auditum archive.");
+  }
+  downloadBase64Bytes(
+    data.archive_base64,
+    `${fileSlug(record.summary, "listening-memory")}-${projection}.auditum`,
+    "application/vnd.auditum+zip",
+  );
+  setListenStatus(`Exported ${projection} .auditum archive.`, "");
+}
+
+async function refreshAuditums() {
+  if (!ui.memoryAuditumList) return;
+  try {
+    const result = await fetchJson("/akousmata/auditum?limit=16");
+    const items = Array.isArray(result.records) ? result.records : [];
+    ui.memoryAuditumList.replaceChildren();
+    if (!items.length) {
+      const empty = document.createElement("p");
+      empty.className = "empty-note";
+      empty.textContent = "No .auditum archives yet.";
+      ui.memoryAuditumList.appendChild(empty);
+      return;
+    }
+    items.forEach((archive) => {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "row-item memory-item";
+      const title = document.createElement("span");
+      title.className = "ri-title";
+      const shortId = typeof archive.genesis_id === "string" ? archive.genesis_id.slice(0, 19) : "archive";
+      title.textContent = archive.title || archive.akousma_id || shortId;
+      const meta = document.createElement("span");
+      meta.className = "ri-meta";
+      meta.textContent = `${archive.projection || "unknown"} · ${archive.policy_status || "none"}`;
+      row.append(title, meta);
+      row.addEventListener("click", () => openAuditum(archive.genesis_id));
+      ui.memoryAuditumList.appendChild(row);
+    });
+  } catch (error) {
+    ui.memoryAuditumList.replaceChildren();
+    const note = document.createElement("p");
+    note.className = "empty-note";
+    note.textContent = `Archives unavailable: ${error.message}`;
+    ui.memoryAuditumList.appendChild(note);
+  }
+}
+
+async function importAuditumFile(file) {
+  if (!file) return;
+  if (file.size > MAX_AUDITUM_IMPORT_BYTES) {
+    setListenStatus("Auditum import exceeds 64 MiB limit.", "error");
+    return;
+  }
+  let response;
+  try {
+    const audience = selectedAuditumAudience();
+    const importUrl = audience
+      ? `/akousmata/auditum/import?audience=${encodeURIComponent(audience)}`
+      : "/akousmata/auditum/import";
+    response = await ownerSession.request(importUrl, {
+      method: "POST",
+      headers: { "content-type": "application/vnd.auditum+zip" },
+      body: file,
+    });
+  } catch (error) {
+    setListenStatus(`Import failed: ${error.message}`, "error");
+    return;
+  }
+  let body = null;
+  try {
+    body = await response.json();
+  } catch (_) {
+    body = null;
+  }
+  if (!response.ok) {
+    const detail = typeof body?.detail === "string" ? body.detail : `HTTP ${response.status}`;
+    setListenStatus(`Import refused: ${detail}`, "error");
+    return;
+  }
+  setListenStatus(`Imported .auditum archive (${body?.projection || "verified"}).`, "");
+  if (ui.memoryAuditumFold) ui.memoryAuditumFold.open = true;
+  await refreshMemory(ui.memorySearch.value.trim() || undefined);
+  if (body?.genesis_id) await openAuditum(body.genesis_id);
+}
+
+function makeMemoryBlock(kickerText) {
+  const section = document.createElement("section");
+  section.className = "memory-block";
+  const kicker = document.createElement("div");
+  kicker.className = "memory-kicker";
+  kicker.textContent = kickerText;
+  section.appendChild(kicker);
+  return section;
+}
+
+async function openAuditum(genesisId) {
+  const view = beginMemoryView("Loading archive…", genesisId);
+  const {audience} = view;
+  const inspectUrl = audience
+    ? `/akousmata/auditum/${encodeURIComponent(genesisId)}?audience=${encodeURIComponent(audience)}`
+    : `/akousmata/auditum/${encodeURIComponent(genesisId)}`;
+  try {
+    const data = await fetchJson(inspectUrl, {signal: view.controller.signal});
+    if (!isCurrentMemoryView(view)) return;
+    akousmataUi.title.textContent = data.akousma_id || data.genesis_id || "Auditum archive";
+    akousmataUi.detail.replaceChildren();
+
+    const meta = document.createElement("p");
+    meta.className = "memory-meta memory-detail-mono";
+    meta.textContent = [
+      data.genesis_id || genesisId,
+      data.projection || "unknown",
+      data.is_sfl_akousma ? "SFL Akousma" : "Tier 0 external",
+      `policy: ${data.policy_status || "none"}`,
+    ].join(" · ");
+    akousmataUi.detail.appendChild(meta);
+
+    if (data.archive_sha256) {
+      const digestBlock = makeMemoryBlock("Archive SHA-256");
+      const p = document.createElement("p");
+      p.className = "memory-detail-mono";
+      p.textContent = String(data.archive_sha256);
+      digestBlock.appendChild(p);
+      akousmataUi.detail.appendChild(digestBlock);
+    }
+
+    const profiles = Array.isArray(data.profiles) ? data.profiles : [];
+    if (profiles.length) {
+      const profBlock = makeMemoryBlock("Profiles");
+      const p = document.createElement("p");
+      p.textContent = profiles.map((item) => String(item)).join(" · ");
+      profBlock.appendChild(p);
+      akousmataUi.detail.appendChild(profBlock);
+    }
+
+    const reconStates = Array.isArray(data.summary?.reconstructability_states)
+      ? data.summary.reconstructability_states
+      : [];
+    if (reconStates.length) {
+      const reconBlock = makeMemoryBlock("Reconstructability");
+      const p = document.createElement("p");
+      p.textContent = reconStates.map((item) => String(item)).join(" · ");
+      reconBlock.appendChild(p);
+      akousmataUi.detail.appendChild(reconBlock);
+    }
+
+    const layers = Array.isArray(data.layers) ? data.layers : [];
+    const layerBlock = makeMemoryBlock(`Layers (${layers.length})`);
+    if (!layers.length) {
+      const p = document.createElement("p");
+      p.textContent = "No layers reported.";
+      layerBlock.appendChild(p);
+    } else {
+      const ul = document.createElement("ul");
+      ul.className = "memory-detail-list";
+      layers.forEach((layer) => {
+        const li = document.createElement("li");
+        const parts = [String(layer.kind || "layer")];
+        if (layer.subtype) parts.push(String(layer.subtype));
+        if (layer.policy_id) parts.push(`policy ${layer.policy_id}`);
+        if (layer.listening_mode) parts.push(String(layer.listening_mode));
+        if (Array.isArray(layer.feature_refs) && layer.feature_refs.length) {
+          const states = layer.feature_refs
+            .map((ref) => String(ref?.effective_reconstructability || "unknown"))
+            .join(", ");
+          parts.push(`features: ${states}`);
+        }
+        li.textContent = parts.join(" · ");
+        ul.appendChild(li);
+      });
+      layerBlock.appendChild(ul);
+    }
+    akousmataUi.detail.appendChild(layerBlock);
+
+    const discCount = Number(data.disclosures?.count || 0);
+    const discBlock = makeMemoryBlock("Disclosures");
+    const discP = document.createElement("p");
+    discP.textContent = discCount ? `${discCount} local disclosure(s) indexed.` : "No disclosures present.";
+    discBlock.appendChild(discP);
+    akousmataUi.detail.appendChild(discBlock);
+
+    const mediaItems = Array.isArray(data.media) ? data.media : [];
+    if (mediaItems.length) {
+      const mediaBlock = makeMemoryBlock(`Media (${mediaItems.length})`);
+      mediaItems.forEach((item) => {
+        const label = document.createElement("p");
+        const statusText = String(item.status || "unknown");
+        const mimeText = String(item.mime || "");
+        const denial = item.playback_denial ? ` · ${item.playback_denial}` : "";
+        label.textContent = `${item.id || "media"} · ${statusText}${mimeText ? ` · ${mimeText}` : ""}${denial}`;
+        mediaBlock.appendChild(label);
+        const safeUrl = item.playable ? safeAuditumMediaUrl(item.media_url) : null;
+        if (safeUrl) {
+          const audioEl = document.createElement("audio");
+          audioEl.controls = true;
+          audioEl.style.width = "100%";
+          mediaBlock.appendChild(audioEl);
+          loadAuthorizedAudio(mediaBlock, audioEl, safeUrl, view);
+        }
+      });
+      akousmataUi.detail.appendChild(mediaBlock);
+    }
+  } catch (error) {
+    if (!isCurrentMemoryView(view)) return;
+    akousmataUi.title.textContent = "Archive unavailable";
+    akousmataUi.detail.replaceChildren();
+    const note = document.createElement("p");
+    note.className = "empty-note";
+    note.textContent = String(error.message || error);
+    akousmataUi.detail.appendChild(note);
+  }
+}
+
 async function refreshMemory(query) {
   try {
     const url = query ? `/akousmata/records?text=${encodeURIComponent(query)}&limit=24` : "/akousmata/records?limit=24";
@@ -3043,6 +3380,7 @@ async function refreshMemory(query) {
     const records = result.records || [];
     if (!records.length) {
       ui.memoryList.innerHTML = `<p class="empty-note">${query ? "No memories match." : "No saved memories yet. Use Remember on a result or session."}</p>`;
+      await refreshAuditums();
       return;
     }
     ui.memoryList.innerHTML = "";
@@ -3062,6 +3400,7 @@ async function refreshMemory(query) {
       wrapper.append(row, memoryMenu(record));
       ui.memoryList.appendChild(wrapper);
     });
+    await refreshAuditums();
   } catch (error) {
     ui.memoryList.innerHTML = `<p class="empty-note">Memory unavailable: ${escapeHtml(error.message)}</p>`;
   }
@@ -3095,6 +3434,7 @@ function memoryMenu(record) {
     ["remember", "Remembered"],
     ["wiki", "Expand listening on Wiki"],
     ["json", "Export memory JSON"],
+    ["auditum", "Export .auditum"],
     ["delete", "Delete memory"],
   ];
   if (state.germEnabled) {
@@ -3149,6 +3489,8 @@ async function handleMemoryAction(action, record) {
     } else if (action === "json") {
       const data = await fetchJson(`/akousmata/records/${encodeURIComponent(record.akousma_id)}`);
       downloadJson(data, `${fileSlug(record.summary, "listening-memory")}.json`);
+    } else if (action === "auditum") {
+      await exportAkousmaAuditum(record);
     } else if (["sound", "prompt"].includes(action)) {
       const data = await fetchJson(`/germ/link?akousma_id=${encodeURIComponent(record.akousma_id)}&mode=${action}`);
       window.open(data.germ_url, "_blank", "noopener");
@@ -3173,6 +3515,27 @@ ui.memoryGo.addEventListener("click", (interaction) => {
 ui.memorySearch.addEventListener("keydown", (event) => {
   if (event.key === "Enter") refreshMemory(ui.memorySearch.value.trim() || undefined);
 });
+if (ui.memoryAuditumProjection) {
+  ui.memoryAuditumProjection.addEventListener("change", () => {
+    const btn = document.getElementById("akousmaExportAuditum");
+    if (btn) btn.textContent = `Export .auditum (${selectedAuditumProjection()})`;
+  });
+}
+if (ui.memoryAuditumAudience) {
+  ui.memoryAuditumAudience.addEventListener("change", () => {
+    if (activeMemoryView?.genesisId && !akousmataUi.modal.hidden) {
+      openAuditum(activeMemoryView.genesisId);
+    }
+  });
+}
+if (ui.memoryAuditumImport && ui.memoryAuditumFile) {
+  ui.memoryAuditumImport.addEventListener("click", () => ui.memoryAuditumFile.click());
+  ui.memoryAuditumFile.addEventListener("change", async () => {
+    const file = ui.memoryAuditumFile.files?.[0];
+    ui.memoryAuditumFile.value = "";
+    if (file) await importAuditumFile(file);
+  });
+}
 
 /* ─────────── memory detail (shared Akousmata store underneath) ───────── */
 
@@ -3183,20 +3546,20 @@ const akousmataUi = {
 };
 
 function showListeningView() {
-  if (akousmataUi.modal) akousmataUi.modal.hidden = true;
+  closeMemoryView();
   closeConversation();
 }
 
 async function openAkousma(akousmaId) {
-  closeConversation();
+  const view = beginMemoryView("Loading memory…");
   try {
-    const data = await fetchJson(`/akousmata/records/${encodeURIComponent(akousmaId)}`);
+    const data = await fetchJson(`/akousmata/records/${encodeURIComponent(akousmaId)}`, {signal: view.controller.signal});
+    if (!isCurrentMemoryView(view)) return;
     const record = data.record;
     akousmataUi.title.textContent = data.summary || akousmaId;
     const rows = [];
     const provenance = record.provenance || {};
     rows.push(`<p class="memory-meta">${escapeHtml(akousmaId)} · ${escapeHtml(provenance.originating_app || "?")} · ${escapeHtml(provenance.origin || "?")} · ${escapeHtml((record.created_at || "").slice(0, 16).replace("T", " "))}</p>`);
-    if (data.audio_available) rows.push(`<section class="memory-block"><div class="memory-kicker">Audio</div><audio controls style="width:100%" src="/akousmata/audio/${encodeURIComponent(akousmaId)}"></audio></section>`);
     const listening = record.listening || {};
     for (const namespace of Object.keys(listening).sort()) {
       const entry = listening[namespace];
@@ -3220,6 +3583,33 @@ async function openAkousma(akousmaId) {
       );
     }
     akousmataUi.detail.innerHTML = rows.join("");
+    if (data.audio_available) {
+      const audioSection = makeMemoryBlock("Audio");
+      const audioEl = document.createElement("audio");
+      audioEl.controls = true;
+      audioEl.style.width = "100%";
+      audioSection.appendChild(audioEl);
+      const firstBlock = akousmataUi.detail.querySelector(".memory-block");
+      if (firstBlock) akousmataUi.detail.insertBefore(audioSection, firstBlock);
+      else akousmataUi.detail.appendChild(audioSection);
+      loadAuthorizedAudio(audioSection, audioEl, `/akousmata/audio/${encodeURIComponent(akousmaId)}`, view);
+    }
+    const exportBar = document.createElement("div");
+    exportBar.className = "memory-actions";
+    const exportBtn = document.createElement("button");
+    exportBtn.id = "akousmaExportAuditum";
+    exportBtn.type = "button";
+    exportBtn.className = "pill-button small";
+    exportBtn.textContent = `Export .auditum (${selectedAuditumProjection()})`;
+    exportBtn.addEventListener("click", async () => {
+      try {
+        await exportAkousmaAuditum({ akousma_id: akousmaId, summary: data.summary });
+      } catch (error) {
+        setListenStatus(`Memory: ${error.message}`, "error");
+      }
+    });
+    exportBar.appendChild(exportBtn);
+    akousmataUi.detail.appendChild(exportBar);
     akousmataUi.detail.querySelectorAll("a[data-akousma]").forEach((anchor) => {
       anchor.addEventListener("click", (event) => {
         event.preventDefault();
@@ -3236,11 +3626,10 @@ async function openAkousma(akousmaId) {
         }
       });
     });
-    akousmataUi.modal.hidden = false;
   } catch (error) {
+    if (!isCurrentMemoryView(view)) return;
     akousmataUi.title.textContent = "Memory unavailable";
     akousmataUi.detail.innerHTML = `<p class="empty-note">${escapeHtml(error.message)}</p>`;
-    akousmataUi.modal.hidden = false;
   }
 }
 
@@ -4820,7 +5209,7 @@ async function openConversation(event = state.lastEvent) {
     state.conversationTurns = existing?.turns || [];
     state.conversationDraftAnswer = "";
   }
-  if (akousmataUi.modal) akousmataUi.modal.hidden = true;
+  closeMemoryView();
   ui.conversationTitle.textContent = "Ask about this listening";
   ui.conversationAnchor.textContent = event.aggregate?.title || event.id || "Listening result";
   ui.conversationPanel.hidden = false;

@@ -7,6 +7,8 @@ import hashlib
 import io
 import json
 import tempfile
+import time
+import urllib.request
 import wave
 from copy import deepcopy
 from pathlib import Path
@@ -50,11 +52,25 @@ def _make_wav_bytes(frames: int = 800, rate: int = 16000) -> bytes:
     return buf.getvalue()
 
 
-def _covenant_dsp_record(store: akousma.AkousmataStore) -> dict:
+def _covenant_dsp_record(store: akousma.AkousmataStore, *, register_covenant: bool = True) -> dict:
     # Build a v1.7-compatible record carrying:
     # - a content-withholding covenant (blocks legacy whole-record exchange)
     # - sensitive GPS location & _private_answers
     # - a >40 KiB DSP similarityVector (offloaded into features/sha256/*.json)
+    import os
+    from oida.covenant import CovenantStore, parse_covenant
+
+    covenant_text = (
+        "# river withholding covenant\n"
+        "covenant: river-withholding/1\n\n"
+        "## rules\n"
+        "- do not reveal: transcript\n\n"
+        "## commitments\n"
+        "- keep this creek quiet\n"
+    )
+    parsed_cov = parse_covenant(covenant_text)
+    if register_covenant and os.environ.get("OIDA_DATA_DIR"):
+        CovenantStore(Path(os.environ["OIDA_DATA_DIR"])).save("river-withholding", covenant_text)
     big_vector = [round((i % 97) / 97.0, 6) for i in range(6000)]
     rec = akousma.new_akousma(
         audio={"asset_id": "cap_cov_dsp_1", "content_hash": "sha256:" + "a" * 64},
@@ -68,6 +84,7 @@ def _covenant_dsp_record(store: akousma.AkousmataStore) -> dict:
             "river-withholding/1",
             name="river withholding covenant",
             contract="akouo/v0.7",
+            sha256_hex=parsed_cov.sha256,
             rules_applied=["do_not_reveal:transcript"],
             withheld=[{"rule": "do_not_reveal", "subject": "transcript", "count": 1}],
             commitments=1,
@@ -385,13 +402,17 @@ def test_downloads_are_nonlocal_and_strict(owner, tmp_path):
         {"projection": "full", "strip_audiences": []}, {"selections": []},
     ):
         assert owner.post(path, json={"akousma_id": rid, **fields}).status_code == 400
-    for projection in ("redacted", "absent", "thin"):
+    for projection in ("thin", "unknown"):
+        for response in (
+            owner.post(path, json={"akousma_id": rid, "projection": projection}),
+            owner.get("/akousmata/auditum", params={"projection": projection}),
+        ):
+            assert response.status_code == 400
+            assert response.json()["detail"] == "projection must be one of full, redacted, absent"
+    for projection in ("redacted", "absent"):
         response = owner.post(path, json={
             "akousma_id": rid, "projection": projection, "strip_audiences": [],
         })
-        if projection == "thin" and response.status_code == 400:
-            assert "resolver" in response.text.lower() or "thin" in response.text.lower()
-            continue
         assert response.status_code == 200, response.text
         archive = tmp_path / "public.auditum"
         archive.write_bytes(base64.b64decode(response.json()["archive_base64"]))
@@ -658,6 +679,52 @@ def _owned_audio(store):
     record["created_at"] = "2020-01-01T00:00:00Z"
     record["provenance"]["consent_status"] = "owned"
     return record
+
+
+@pytest.mark.parametrize("mode", ["binary", "json", "offer"])
+def test_refused_export_leaves_no_media_approval(owner, mode):
+    with akousma.AkousmataStore() as store:
+        rid = store.put(_owned_audio(store))
+    options = dict(projection="redacted", include_audio=True, media_release_audience="research")
+    if mode == "offer":
+        path = "/owner/exchange/auditum-offer"
+        options.update(record_id=rid, recipient_id="research", permission_ref="owner", idempotency_key="handoff")
+    else:
+        path = f"/akousmata/auditum/export?format={mode}"
+        options.update(akousma_id=rid)
+
+    assert owner.put("/covenant", json=dict(name="retain", text="- do not retain: raw audio", activate=True)).is_success
+    refused = owner.post(path, json=options)
+    assert refused.status_code == 423 and "raw-audio" in refused.text
+    with akousma.AkousmataStore() as store:
+        assert store.conn.execute("SELECT count(*) FROM auditum_approvals").fetchone()[0] == 0
+
+    assert owner.put("/covenant", json=dict(name="allow", text="# Allow", activate=True)).is_success
+    assert owner.post(path, json=options).is_success
+    with akousma.AkousmataStore() as store:
+        assert store.conn.execute("SELECT count(*) FROM auditum_approvals").fetchone()[0] == 1
+
+
+def test_refused_second_pass_rolls_back_whole_export(owner):
+    cached = json.loads((Path(__file__).parent / "fixtures/sources/cached-listening.json").read_text())
+    selections = []
+    with akousma.AkousmataStore() as store:
+        for with_location in (False, True):
+            record = _owned_audio(store)
+            record["auditum"] = deepcopy(cached["auditum"])
+            if with_location:
+                record["extensions"]["capture"] = {"location_label": "retained-place"}
+            selections.append({
+                "record_ref": store.put(record),
+                "listening_ref": record["auditum"]["listenings"][0]["listening_id"],
+            })
+    assert owner.put("/covenant", json=dict(name="retain", text="- do not retain: location", activate=True)).is_success
+    response = owner.post("/akousmata/auditum/export", json=dict(
+        selections=selections, projection="redacted", include_audio=True, media_release_audience="research",
+    ))
+    assert response.status_code == 423 and "location" in response.text
+    with akousma.AkousmataStore() as store:
+        assert store.conn.execute("SELECT count(*) FROM auditum_approvals").fetchone()[0] == 0
 
 
 def test_download_and_offer_recheck_recipient_withdrawal(owner, tmp_path):
@@ -1152,3 +1219,724 @@ def test_draft2_embeddings_observation_metadata_and_similar_auditum(owner, tmp_p
 
     assert owner.get("/akousmata/auditum/not-a-genesis/similar").status_code == 400
     assert owner.get(f"/akousmata/auditum/sha256:{'0' * 64}/similar").status_code == 404
+
+
+def test_equal_quiet_hours_refuse_every_minute_like_auditum():
+    from oida.covenant import CovenantEngine, parse_covenant
+
+    covenant = parse_covenant("- quiet hours: 06:00-06:00 UTC\n")
+    engine = CovenantEngine(covenant)
+    enforcer = auditum.PolicyEnforcer([covenant.to_auditum_policy()])
+    for minute in range(24 * 60):
+        now = time.gmtime(minute * 60)
+        timestamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", now)
+        assert enforcer.check_input_window(occurred_at=timestamp)["allowed"] is False, timestamp
+        assert engine.refuse_quiet_hours(now=now) is not None, timestamp
+
+
+@pytest.mark.parametrize(("grammar", "key"), [("auditum-policy-v1", "policy_id"), ("listening-controls-v1", "profile_id")])
+def test_bom_fenced_policy_preserves_id_and_source_bytes(tmp_path, grammar, key):
+    from oida.covenant import CovenantStore
+
+    text = (
+        f"\ufeff```{grammar}\r\n{key}: rain/1\r\n"
+        "feature_policy:\r\n  forbid_reconstructable_features: true\r\n"
+        "```\r\nListen to the rain.\r\n"
+    )
+    expected = auditum.compile_listening_markdown(text.encode("utf-8"))
+    store = CovenantStore(tmp_path)
+    saved = store.save("outer", text)
+    assert saved.to_auditum_policy() == expected
+    store.activate("outer")
+    loaded = store.active()
+    assert loaded.sha256 == expected["source_document_sha256"] == hashlib.sha256(text.encode()).hexdigest()
+    assert loaded.to_auditum_policy() == expected
+    assert expected["policy_id"] == "rain/1"
+
+
+def test_covenant_to_auditum_policy_and_unverified_policy_ref_fails_closed(owner):
+    from oida.covenant import parse_covenant
+
+    text = (
+        "# creek covenant\n"
+        "covenant: creek-policy/2\n\n"
+        "## rules\n"
+        "- ignore: speech\n"
+        "- do not reveal: transcript, speaker identity, affect, song identity, events, spectral detail\n"
+        "- do not retain: raw audio, location, memory\n"
+        "- coarsen: location to 2.5 km\n"
+        "- max window: 15 s\n"
+        "- quiet hours: 22:00-06:00\n"
+        "- require speech-free audio\n\n"
+        "## commitments\n"
+        "- stay quiet by the bank\n"
+    )
+    cov = parse_covenant(text)
+    compiled = cov.to_auditum_policy()
+    policy = compiled["policy"]
+    auditum.validate_policy(policy)
+    assert compiled["policy_id"] == "creek-policy/2"
+    assert compiled["source_document_sha256"] == cov.sha256
+    assert compiled["policy_profile_sha256"] == auditum.policy_profile_sha256(policy)
+
+    c = policy["constraints"]
+    assert set(c["forbidden_extractions"]) >= {
+        "speech_transcript", "speaker_identity", "speaker_biometrics",
+        "affect", "song_identity", "exact_location", "raw_events",
+        "spectral_detail", "inline_audio",
+    }
+    assert c["media_policy"]["allowed_statuses"] == ["withheld", "absent"]
+    assert c["media_policy"]["forbid_audio_previews"] is True
+    assert c["media_policy"]["require_speech_free"] is True
+    assert c["media_policy"]["max_window_ms"] == 15000.0
+    # Floating local quiet hours must NOT be emitted as quiet_hours_utc!
+    assert "quiet_hours_utc" not in c["media_policy"]
+    assert policy["ext"]["oida.covenant/1"]["local_quiet_hours"] == [
+        {"start": "22:00", "end": "06:00", "timezone": "local"}
+    ]
+    assert c["feature_policy"]["forbid_reconstructable_features"] is True
+    assert c["feature_policy"]["allow_low_res_spectral"] is False
+    assert c["redaction_policy"]["location_coarsening_km"] == 2.5
+    assert set(c["redaction_policy"]["isolate_categories"]) >= {
+        "transcript", "identity", "biometric", "location",
+    }
+    assert c["opacity_and_silence"]["forbid_policy_prose_in_public_layers"] is True
+    assert c["opacity_and_silence"]["forbid_silent_omission"] is True
+    assert c["opacity_and_silence"]["coded_silence_default_outcome"] == "refuse"
+    assert "stay quiet by the bank" not in json.dumps(policy)
+
+    fenced = (
+        "# fenced policy\n\n"
+        "```auditum-policy-v1\n"
+        "policy_id: fenced-policy/1\n"
+        "feature_policy:\n"
+        "  forbid_reconstructable_features: true\n"
+        "  allow_low_res_spectral: false\n"
+        "```\n"
+    )
+    fenced_compiled = parse_covenant(fenced).to_auditum_policy()
+    expected = auditum.compile_listening_markdown(fenced)
+    assert fenced_compiled == expected
+
+    # An explicit fenced policy_id starting with "policy:" must NOT be overwritten.
+    explicit_prefix = (
+        "# outer covenant\n"
+        "covenant: outer-id/1\n\n"
+        "```auditum-policy-v1\n"
+        "policy_id: policy:explicit-name\n"
+        "feature_policy:\n"
+        "  forbid_reconstructable_features: true\n"
+        "```\n"
+    )
+    prefix_compiled = parse_covenant(explicit_prefix).to_auditum_policy()
+    prefix_expected = auditum.compile_listening_markdown(explicit_prefix)
+    assert prefix_compiled == prefix_expected
+    assert prefix_compiled["policy_id"] == "policy:explicit-name"
+
+    # Explicit fixed-offset quiet hours (e.g. Bogota -05:00) convert accurately to UTC
+    # and match runtime refuse_quiet_hours() decisions.
+    bogota_cov = parse_covenant("# bogota\n## rules\n- quiet hours: 22:00-06:00 -05:00\n")
+    bogota_pol = bogota_cov.to_auditum_policy()["policy"]
+    assert bogota_pol["constraints"]["media_policy"]["quiet_hours_utc"] == [
+        {"start_hour": 3, "start_minute": 0, "end_hour": 11, "end_minute": 0}
+    ]
+    from oida.covenant import CovenantEngine
+    enforcer = auditum.PolicyEnforcer([bogota_pol])
+    bogota_engine = CovenantEngine(bogota_cov)
+    # 08:00Z == 03:00 in Bogota (-05:00) -> inside quiet hours!
+    t_03_bog = time.struct_time((2026, 12, 29, 8, 0, 0, 1, 363, 0))
+    assert not enforcer.check_input_window(occurred_at="2026-12-29T08:00:00Z")["allowed"]
+    with patch("time.mktime", lambda s: 1798531200):  # 2026-12-29T08:00:00Z
+        assert bogota_engine.refuse_quiet_hours(now=t_03_bog) is not None
+    # 23:00Z == 18:00 in Bogota (-05:00) -> outside quiet hours!
+    t_18_bog = time.struct_time((2026, 12, 28, 23, 0, 0, 0, 362, 0))
+    assert enforcer.check_input_window(occurred_at="2026-12-28T23:00:00Z")["allowed"]
+    with patch("time.mktime", lambda s: 1798498800):  # 2026-12-28T23:00:00Z
+        assert bogota_engine.refuse_quiet_hours(now=t_18_bog) is None
+
+    # Bogota local TZ floating quiet hours are never converted as UTC.
+    bogota_floating = parse_covenant("# bogota floating\n## rules\n- quiet hours: 22:00-06:00\n")
+    floating_pol = bogota_floating.to_auditum_policy()["policy"]
+    assert "quiet_hours_utc" not in floating_pol["constraints"].get("media_policy", {})
+    assert auditum.PolicyEnforcer([floating_pol]).check_input_window(occurred_at="2026-12-28T23:00:00Z")["allowed"]
+
+    # Floating equal endpoints (06:00-06:00, 00:00-00:00) denote full-day quiet in every TZ -> match Auditum across all 1,440 minutes.
+    for span in ("06:00-06:00", "00:00-00:00"):
+        eq_cov = parse_covenant(f"# floating equal {span}\n## rules\n- quiet hours: {span}\n")
+        eq_pol = eq_cov.to_auditum_policy()["policy"]
+        eq_engine = CovenantEngine(eq_cov)
+        eq_enforcer = auditum.PolicyEnforcer([eq_pol])
+        assert eq_pol["constraints"]["media_policy"]["quiet_hours_utc"] == [
+            {"start_hour": 0, "start_minute": 0, "end_hour": 0, "end_minute": 0}
+        ]
+        for minute_of_day in range(1440):
+            hh, mm = divmod(minute_of_day, 60)
+            st = time.struct_time((2026, 12, 28, hh, mm, 0, 0, 362, 0))
+            assert eq_engine.refuse_quiet_hours(now=st) is not None
+            assert eq_enforcer.check_input_window(occurred_at=f"2026-12-28T{hh:02d}:{mm:02d}:00Z")["allowed"] is False
+
+    # Unmatched historical policy_ref MUST fail closed on non-local export and offer.
+    with akousma.AkousmataStore() as store:
+        unmatched_id = _covenant_dsp_record(store, register_covenant=False)["akousma_id"]
+    denied_export = owner.post(
+        "/akousmata/auditum/export",
+        json={"akousma_id": unmatched_id, "projection": "redacted", "include_audio": False},
+    )
+    assert denied_export.status_code == 400
+    assert "Unverified policy_ref" in denied_export.text
+    denied_offer = owner.post(
+        "/owner/exchange/auditum-offer",
+        json=dict(
+            record_id=unmatched_id, recipient_id="peer", permission_ref="owner",
+            idempotency_key="unverified-policy", projection="redacted", include_audio=False,
+        ),
+    )
+    assert denied_offer.status_code == 400
+    assert "Unverified policy_ref" in denied_offer.text
+
+
+def _build_feature_archive(
+    tmp_path: Path, state: str, *, sfl_akousma_id: str | None = None
+) -> tuple[bytes, str]:
+    from auditum.tensors import encode_tensor
+
+    name = f"feat-{state}-{sfl_akousma_id or 'ext'}"
+    bundle_dir = tmp_path / name
+    source_sha = "0" * 64
+    if sfl_akousma_id:
+        with akousma.AkousmataStore(tmp_path / f"seed-{name}") as seed_store:
+            rec = akousma.new_akousma(audio={"asset_id": "recon_seed"}, originating_app="oida")
+            rec["akousma_id"] = sfl_akousma_id
+            rec["provenance"]["consent_status"] = "owned"
+            seed_store.put(rec)
+            source_sha = seed_store.record_sha256(sfl_akousma_id)
+            base_archive = tmp_path / f"base-{name}.auditum"
+            seed_store.export_record_as_auditum(
+                sfl_akousma_id, output_path=base_archive, target_projection="full", local_only=True,
+            )
+        bundle = auditum.unpack(base_archive, bundle_dir)
+    else:
+        bundle, _, _ = auditum.init_bundle(bundle_dir, subject=state, projection="full")
+
+    if state == "reconstructable_spectral":
+        blob = encode_tensor([[1.0 + 0.5j, 0.2 - 0.1j]], [1, 2], "complex64")
+        fsha = hashlib.sha256(blob).hexdigest()
+        ext = "bin"
+        fref = {
+            "sha256": fsha,
+            "mime": "application/octet-stream",
+            "kind": "stft_complex",
+            "path": f"features/sha256/{fsha}.{ext}",
+            "dtype": "complex64",
+            "representation_class": "spectral_tensor",
+            "reconstructability": "reconstructable_spectral",
+            "tensor": {"shape": [1, 2], "layout": "c_contiguous_le", "axes": ["frame", "freq_bin"]},
+            "spectral": {"transform": "stft", "phase_preserved": True, "sample_rate_hz": 16000},
+        }
+    elif state == "invertible_codec_tokens":
+        blob = encode_tensor([1, 2, 3, 4], [4], "int32")
+        fsha = hashlib.sha256(blob).hexdigest()
+        ext = "bin"
+        fref = {
+            "sha256": fsha,
+            "mime": "application/octet-stream",
+            "kind": "codec_tokens",
+            "path": f"features/sha256/{fsha}.{ext}",
+            "dtype": "int32",
+            "representation_class": "codec_tokens",
+            "reconstructability": "invertible_codec_tokens",
+            "tensor": {"shape": [4], "layout": "c_contiguous_le", "axes": ["frame"]},
+            "codec_space": {
+                "codec_id": "encodec-24khz",
+                "frame_rate_hz": 75.0,
+                "n_codebooks": 1,
+                "decoder_available_publicly": True,
+            },
+        }
+    elif state == "low_res_spectral":
+        blob = encode_tensor([[0.1, 0.2, 0.3, 0.4]], [1, 4], "float32")
+        fsha = hashlib.sha256(blob).hexdigest()
+        ext = "f32"
+        fref = {
+            "sha256": fsha,
+            "mime": "application/octet-stream",
+            "kind": "mel_coarse",
+            "path": f"features/sha256/{fsha}.{ext}",
+            "dtype": "float32",
+            "representation_class": "spectral_tensor",
+            "reconstructability": "low_res_spectral",
+            "tensor": {"shape": [1, 4], "layout": "c_contiguous_le", "axes": ["frame", "mel_bin"]},
+            "spectral": {"transform": "mel", "phase_preserved": False, "n_bins": 4, "sample_rate_hz": 16000},
+        }
+    elif state == "non_invertible_summary":
+        blob = auditum.encode_embedding_f32([0.5, 0.5, 0.5, 0.5])
+        fsha = hashlib.sha256(blob).hexdigest()
+        ext = "f32"
+        fref = {
+            "sha256": fsha,
+            "mime": auditum.EMBEDDING_MIME,
+            "kind": "embedding",
+            "path": f"features/sha256/{fsha}.{ext}",
+            "dtype": "float32",
+            "reconstructability": "non_invertible_summary",
+            "embedding_space": {
+                "model": "test-enc", "revision": "a" * 40,
+                "preprocessing_sha256": "b" * 64, "dimensions": 4,
+                "pooling": "mean", "metric": "cosine",
+            },
+        }
+    else:
+        blob = b"\x01\x02\x03\x04\x05\x06\x07\x08"
+        fsha = hashlib.sha256(blob).hexdigest()
+        ext = "bin"
+        fref = {
+            "sha256": fsha,
+            "mime": "application/octet-stream",
+            "kind": "opaque_blob",
+            "path": f"features/sha256/{fsha}.{ext}",
+            "reconstructability": "unknown",
+        }
+
+    auditum.append_layer(
+        bundle,
+        {
+            "kind": "observation",
+            "listener": {"type": "model", "id": "test-listener"},
+            "time_basis": "unanchored",
+            "tiers": [],
+            "feature_refs": [fref],
+        },
+        features=[(blob, ext, fref["mime"])],
+    )
+    archive = auditum.pack(bundle, tmp_path / f"{name}.auditum")
+    assert auditum.verify(archive).ok
+    return archive.read_bytes(), source_sha
+
+
+@pytest.mark.parametrize("state", ["reconstructable_spectral", "invertible_codec_tokens", "unknown"])
+@pytest.mark.parametrize("mode", ["archive", "canonical", "navigator", "exchange", "offer"])
+def test_reconstructability_gate_blocks_raw_audio_forbidden_features(owner, tmp_path, monkeypatch, state, mode):
+    from oida import listening_bundles
+
+    assert owner.put("/covenant", json=dict(
+        name="no-raw", text="- do not retain: raw audio", activate=True,
+    )).is_success
+    rid = "akm_recon_guard"
+    raw, source_sha = _build_feature_archive(
+        tmp_path, state, sfl_akousma_id=rid if mode == "exchange" else None
+    )
+
+    if mode == "archive":
+        res = owner.post("/akousmata/auditum/import", content=raw, headers={"Content-Type": "application/vnd.auditum+zip"})
+    elif mode == "canonical":
+        res = owner.post(
+            "/akousmata/auditum/import",
+            json={"archive_base64": base64.b64encode(raw).decode(), "import_akousma": True},
+        )
+    elif mode == "navigator":
+        nav_client = TestClient(owner.app, base_url="http://127.0.0.1", client=("127.0.0.1", 53001))
+        res = nav_client.post("/library/api/auditum/import", content=raw, headers={"Content-Type": "application/vnd.auditum+zip"})
+    elif mode == "exchange":
+        summary = auditum_bridge.auditum_summary_for_index(raw)
+        res = owner.post("/owner/exchange/auditum-receive", json=dict(
+            contract=AUDITUM_EXCHANGE_CONTRACT, sender_id="peer", idempotency_key=f"recon-{state}",
+            recipient_id=owner.get("/owner/exchange/capabilities").json()["recipient_id"],
+            permission_ref="transfer", projection=summary["projection"], genesis_id=summary["genesis_id"],
+            source_akousma_id=rid, source_sha256=source_sha,
+            archive_sha256=summary["archive_sha256"],
+            archive_base64=base64.b64encode(raw).decode(),
+        ))
+    else:
+        with akousma.AkousmataStore() as store:
+            rec = _owned_audio(store)
+            offer_rid = store.put(rec)
+        orig_export = listening_bundles.export_projection
+        monkeypatch.setattr(
+            listening_bundles,
+            "export_projection",
+            lambda *a, **kw: {**orig_export(*a, **kw), "archive_bytes": raw, "sha256": hashlib.sha256(raw).hexdigest()},
+        )
+        res = owner.post("/owner/exchange/auditum-offer", json=dict(
+            record_id=offer_rid, recipient_id="peer", permission_ref="owner",
+            idempotency_key=f"offer-recon-{state}", projection="redacted", include_audio=False,
+        ))
+
+    assert res.status_code == 423, (mode, state, res.text)
+    assert state in res.text
+    with akousma.AkousmataStore() as store:
+        assert not store.list_auditums()
+        assert store.get(rid) is None
+
+
+def test_reconstructability_gate_respects_low_res_spectral_and_non_invertible(owner, tmp_path):
+    low_res, _ = _build_feature_archive(tmp_path, "low_res_spectral")
+    summary_only, _ = _build_feature_archive(tmp_path, "non_invertible_summary")
+
+    assert owner.put("/covenant", json=dict(
+        name="no-raw", text="- do not retain: raw audio", activate=True,
+    )).is_success
+    headers = {"Content-Type": "application/vnd.auditum+zip"}
+    assert owner.post("/akousmata/auditum/import", content=summary_only, headers=headers).status_code == 200
+    assert owner.post("/akousmata/auditum/import", content=low_res, headers=headers).status_code == 200
+
+    for rule_text in ("- do not retain: low-res spectral", "- do not reveal: spectral detail"):
+        assert owner.put("/covenant", json=dict(name="no-low", text=rule_text, activate=True)).is_success
+        denied = owner.post("/akousmata/auditum/import", content=low_res, headers=headers)
+        assert denied.status_code == 423, (rule_text, denied.text)
+        assert "low_res_spectral" in denied.text
+
+
+@pytest.mark.parametrize("state", ["low_res_spectral", "non_invertible_summary"])
+def test_reconstructability_gate_accepts_pathless_feature_refs(owner, tmp_path, state):
+    from auditum.tensors import encode_tensor
+
+    bundle, _, _ = auditum.init_bundle(tmp_path / f"pathless-{state}", subject=state, projection="full")
+    if state == "low_res_spectral":
+        blob = encode_tensor([[0.1, 0.2, 0.3, 0.4]], [1, 4], "float32")
+        fsha = hashlib.sha256(blob).hexdigest()
+        ext = "f32"
+        fref = {
+            "sha256": fsha,
+            "mime": "application/octet-stream",
+            "kind": "mel_coarse",
+            "dtype": "float32",
+            "representation_class": "spectral_tensor",
+            "reconstructability": "low_res_spectral",
+            "tensor": {"shape": [1, 4], "layout": "c_contiguous_le", "axes": ["frame", "mel_bin"]},
+            "spectral": {"transform": "mel", "phase_preserved": False, "n_bins": 4, "sample_rate_hz": 16000},
+        }
+    else:
+        blob = auditum.encode_embedding_f32([0.5, 0.5, 0.5, 0.5])
+        fsha = hashlib.sha256(blob).hexdigest()
+        ext = "f32"
+        fref = {
+            "sha256": fsha,
+            "mime": auditum.EMBEDDING_MIME,
+            "kind": "embedding",
+            "dtype": "float32",
+            "reconstructability": "non_invertible_summary",
+            "embedding_space": {
+                "model": "test-enc", "revision": "a" * 40,
+                "preprocessing_sha256": "b" * 64, "dimensions": 4,
+                "pooling": "mean", "metric": "cosine",
+            },
+        }
+    auditum.append_layer(
+        bundle,
+        {
+            "kind": "observation",
+            "listener": {"type": "model", "id": "test-listener"},
+            "time_basis": "unanchored",
+            "tiers": [],
+            "feature_refs": [fref],
+        },
+        features=[(blob, ext, fref["mime"])],
+    )
+    archive = auditum.pack(bundle, tmp_path / f"pathless-{state}.auditum")
+    assert auditum.verify(archive).ok
+    assert owner.put("/covenant", json=dict(name="no-raw", text="- do not retain: raw audio", activate=True)).is_success
+    res = owner.post(
+        "/akousmata/auditum/import",
+        content=archive.read_bytes(),
+        headers={"Content-Type": "application/vnd.auditum+zip"},
+    )
+    assert res.status_code == 200, res.text
+
+
+def test_mounted_auditum_media_route_audience_forwarding_and_range(owner, tmp_path):
+    wav = _make_wav_bytes(1600)
+    with akousma.AkousmataStore(tmp_path / "source") as source:
+        uri = source.put_audio(wav, ext="wav")
+        rec = akousma.new_akousma(
+            audio={"asset_id": "media_clip", "uri": uri, "content_hash": "sha256:" + hashlib.sha256(wav).hexdigest()},
+            originating_app="oida",
+            summary="media playback check",
+        )
+        rec["created_at"] = "2020-01-01T00:00:00Z"
+        rec["provenance"]["consent_status"] = "owned"
+        rid = source.put(rec)
+        raw = source.export_record_as_auditum(
+            rid, target_projection="redacted", local_only=False, media_release_audience="research",
+        )
+
+    headers = {"Content-Type": "application/vnd.auditum+zip"}
+    imp = owner.post("/akousmata/auditum/import?audience=research", content=raw, headers=headers)
+    assert imp.status_code == 200, imp.text
+    gid = imp.json()["genesis_id"]
+    archive_sha = imp.json()["archive_sha256"]
+
+    # Imported archives cannot self-authorize playback before local host approval.
+    pre_detail = owner.get(f"/akousmata/auditum/{gid}", params={"audience": "research"}).json()
+    pre_media = pre_detail["media"][0]
+    assert pre_media["playable"] is False
+    assert owner.get(f"/akousmata/auditum/{gid}/media/{pre_media['id']}", params={"audience": "research"}).status_code == 403
+
+    # Record the host approval for the verified media_release receipt(s).
+    with akousma.AkousmataStore() as store:
+        _, _, container, layers, _ = store.verified_auditum(gid)
+        receipts = [
+            lid for lid, layer in layers.items()
+            if layer.get("subtype") == "media_release"
+            and any(r.get("audience") == "research" and not r.get("revoked") for r in layer.get("media_releases", []))
+        ]
+        assert receipts
+        store.approve_auditum_media(archive_sha, audience="research", receipt_ids=receipts)
+
+    # Direct Oída inspect forwards audience and emits Oída-relative media_url.
+    detail = owner.get(f"/akousmata/auditum/{gid}", params={"audience": "research"}).json()
+    media_item = detail["media"][0]
+    assert media_item["playable"] is True
+    assert media_item["media_url"] == f"/akousmata/auditum/{gid}/media/{media_item['id']}?audience=research"
+
+    # Full 200 playback, partial 206 range, invalid 416 range, and unauthorized 403 audience.
+    full = owner.get(media_item["media_url"])
+    assert full.status_code == 200
+    assert full.content == wav
+    assert full.headers["accept-ranges"] == "bytes"
+    assert full.headers["cache-control"] == "no-store"
+
+    part = owner.get(media_item["media_url"], headers={"Range": "bytes=0-15"})
+    assert part.status_code == 206
+    assert part.content == wav[:16]
+    assert part.headers["content-range"] == f"bytes 0-15/{len(wav)}"
+
+    bad_range = owner.get(media_item["media_url"], headers={"Range": f"bytes={len(wav) + 10}-{len(wav) + 20}"})
+    assert bad_range.status_code == 416
+
+    wrong_aud = owner.get(f"/akousmata/auditum/{gid}/media/{media_item['id']}", params={"audience": "other"})
+    assert wrong_aud.status_code == 403
+
+    # Mounted navigator /library route enforces host authorization and forwards audience.
+    nav_remote = TestClient(owner.app, base_url="http://127.0.0.1")
+    assert nav_remote.get(f"/library/api/auditum/{gid}/media/{media_item['id']}", params={"audience": "research"}).status_code == 403
+    nav_local = TestClient(owner.app, base_url="http://127.0.0.1", client=("127.0.0.1", 53001))
+    nav_detail = nav_local.get(f"/library/api/auditum/{gid}", params={"audience": "research"}).json()
+    assert nav_detail["media"][0]["media_url"] == f"/library/api/auditum/{gid}/media/{media_item['id']}?audience=research"
+    assert nav_local.get(nav_detail["media"][0]["media_url"]).content == wav
+    assert nav_local.get(f"/library/api/auditum/{gid}/media/{media_item['id']}", params={"audience": "other"}).status_code == 403
+    assert owner.get(media_item["media_url"], headers={"Host": "evil.example"}).status_code == 403
+
+    # Causal revocation blocks both Oída and mounted navigator playback.
+    origin = tmp_path / "media-src.auditum"
+    origin.write_bytes(raw)
+    bundle = auditum.unpack(origin, tmp_path / "media-revoked")
+    auditum.append_layer(bundle, {
+        "kind": "governance", "subtype": "media_release", "authority": "steward",
+        "media_releases": [{
+            "genesis_id": gid, "media_sha256": media_item["sha256"],
+            "audience": "research", "authorized_by": "steward", "basis": "withdrawn", "revoked": True,
+        }],
+    }, created_at="2020-01-02T00:00:00Z")
+    revoked_bytes = auditum.pack(bundle, tmp_path / "media-revoked.auditum").read_bytes()
+    assert owner.post("/akousmata/auditum/import", content=revoked_bytes, headers=headers).status_code == 200
+    assert owner.get(media_item["media_url"]).status_code == 403
+    assert nav_local.get(nav_detail["media"][0]["media_url"]).status_code == 403
+
+    # Forgetting returns 404 on both routes.
+    with akousma.AkousmataStore() as store:
+        assert store.forget_auditum(gid)
+    assert owner.get(media_item["media_url"]).status_code == 404
+    assert nav_local.get(nav_detail["media"][0]["media_url"]).status_code == 404
+
+
+def test_capabilities_advertise_auditum_draft3(owner):
+    exch = owner.get("/owner/exchange/capabilities").json()["auditum"]
+    assert exch["spec_version"] == "v1.0-draft3"
+    assert exch["package_version"] == "0.3.0"
+    assert exch["media_type"] == "application/vnd.auditum+zip"
+    assert exch["default_projection"] == "redacted"
+    assert exch["policy_schema"] == "auditum.policy/1"
+    assert exch["reconstructability_gate"] is True
+    assert exch["projections"] == ["full", "redacted", "absent"]
+    assert "thin" not in exch["projections"]
+    schemas = owner.app.openapi()["components"]["schemas"]
+    for model in ("AuditumOfferRequest", "AuditumExchangePacket"):
+        assert schemas[model]["properties"]["projection"]["enum"] == exch["projections"]
+    for route in ("offer", "receive"):
+        response = owner.post(f"/owner/exchange/auditum-{route}", json={"projection": "thin"})
+        assert response.status_code == 422
+        errors = [e for e in response.json()["detail"] if e["loc"][-1] == "projection"]
+        assert len(errors) == 1 and "thin" not in errors[0]["msg"]
+    assert exch["endpoints"]["media"] == "/akousmata/auditum/{genesis_id}/media/{media_id}"
+
+    gw = owner.get("/gateway").json()
+    assert gw["components"]["auditum"]["spec_version"] == "v1.0-draft3"
+    assert gw["components"]["auditum"]["package_version"] == "0.3.0"
+    assert gw["components"]["auditum"]["media_type"] == "application/vnd.auditum+zip"
+    assert gw["auditum"]["projections"] == ["full", "redacted", "absent"]
+    assert "thin" not in gw["auditum"]["projections"]
+    assert gw["auditum"]["reconstructability_gate"] is True
+
+
+@pytest.mark.parametrize("server", ["http://localhost", "https://owner.example"])
+def test_owner_http_requests_are_direct_and_do_not_redirect(monkeypatch, server):
+    from harness import http_client
+
+    monkeypatch.setattr(http_client, "_owners", {})
+    monkeypatch.setattr(http_client, "workspace_id", lambda: None)
+    monkeypatch.setattr(http_client, "workspace_generation", lambda: None)
+    monkeypatch.setattr(http_client, "_compat_env", lambda *args: None)
+    monkeypatch.setattr(urllib.request, "getproxies", lambda: pytest.fail("inherited environment proxies"))
+    calls = []
+
+    def fake_open(opener, request, *, timeout):
+        assert any(isinstance(h, http_client._NoRedirectHandler) for h in opener.handlers)
+        calls.append(request.selector)
+        if request.selector == "/owner/identity":
+            data = json.dumps(dict(contract="centaur/owner-identity/v1", mode="legacy",
+                                   owner="oida", binding="a" * 64)).encode()
+        else:
+            data = b"archive" if request.selector == "/binary" else b"{}"
+        response = io.BytesIO(data)
+        response.status = 200
+        response.headers = {}
+        return response
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", fake_open)
+    assert http_client.post_bytes(server, "/binary", {}) == (b"archive", {})
+    assert http_client.post_json(server, "/json", {}) == {}
+    assert http_client.get_json(server, "/health") == {}
+    assert calls == ["/owner/identity", "/binary", "/owner/identity", "/json", "/health"]
+
+
+def test_memory_cli_auditum_commands(owner, tmp_path, monkeypatch, capsys):
+    from argparse import Namespace
+    from harness import akoe_cli
+
+    with akousma.AkousmataStore() as store:
+        rid = store.put(_owned_audio(store))
+
+    def fake_post(server, endpoint, payload, timeout=600):
+        resp = owner.post(endpoint, json=payload)
+        assert resp.status_code == 200, resp.text
+        return resp.json()
+
+    def fake_post_bytes(server, endpoint, payload, *, accept="application/vnd.auditum+zip", timeout=600, max_response_bytes=64 * 1024 * 1024):
+        resp = owner.post(endpoint, json=payload, headers={"Accept": accept})
+        assert resp.status_code == 200, resp.text
+        assert resp.headers["content-type"].startswith("application/vnd.auditum+zip")
+        assert len(resp.content) <= max_response_bytes
+        return resp.content, {k.lower(): v for k, v in resp.headers.items()}
+
+    def fake_get(server, endpoint, timeout=120):
+        resp = owner.get(endpoint)
+        assert resp.status_code == 200, resp.text
+        return resp.json()
+
+    monkeypatch.setattr(akoe_cli, "post_json", fake_post)
+    monkeypatch.setattr(akoe_cli, "post_bytes", fake_post_bytes)
+    monkeypatch.setattr(akoe_cli, "get_json", fake_get)
+
+    out_file = tmp_path / "cli-export.auditum"
+    akoe_cli.run_memory(Namespace(
+        action="export-auditum", query=rid, akousma_id=None, genesis_id=None, path=None,
+        output=str(out_file), projection="redacted", include_audio=False,
+        audience=None, authority=None, basis=None, verify_signatures=False,
+        import_akousma=False, limit=None, trace_id=None, server="http://127.0.0.1",
+    ))
+    exported = json.loads(capsys.readouterr().out)
+    assert exported["projection"] == "redacted"
+    assert out_file.is_file() and auditum.verify(out_file).ok
+    assert "archive_base64" not in exported
+
+    akoe_cli.run_memory(Namespace(
+        action="import-auditum", query=str(out_file), akousma_id=None, genesis_id=None, path=None,
+        output=None, projection="redacted", include_audio=False,
+        audience=None, authority=None, basis=None, verify_signatures=False,
+        import_akousma=False, limit=None, trace_id=None, server="http://127.0.0.1",
+    ))
+    imported = json.loads(capsys.readouterr().out)
+    gid = imported["genesis_id"]
+    assert imported["imported"] is True
+
+    akoe_cli.run_memory(Namespace(
+        action="inspect-auditum", query=gid, akousma_id=None, genesis_id=None, path=None,
+        output=None, projection="redacted", include_audio=False,
+        audience="research", authority=None, basis=None, verify_signatures=False,
+        import_akousma=False, limit=None, trace_id=None, server="http://127.0.0.1",
+    ))
+    inspected = json.loads(capsys.readouterr().out)
+    assert inspected["genesis_id"] == gid
+
+    akoe_cli.run_memory(Namespace(
+        action="inspect-auditum", query=None, akousma_id=None, genesis_id=None, path=None,
+        output=None, projection="redacted", include_audio=False,
+        audience=None, authority=None, basis=None, verify_signatures=False,
+        import_akousma=False, limit=5, trace_id=None, server="http://127.0.0.1",
+    ))
+    listed = json.loads(capsys.readouterr().out)
+    assert listed["total"] == 1
+
+
+def test_memory_cli_export_auditum_streams_over_12mb_binary(owner, tmp_path, monkeypatch, capsys):
+    from argparse import Namespace
+    from harness import akoe_cli
+
+    big_wav = b"RIFF" + (12 * 1024 * 1024 + 4096).to_bytes(4, "little") + b"WAVE" + (b"\x00" * (12 * 1024 * 1024 + 4092))
+    with akousma.AkousmataStore() as store:
+        uri = store.put_audio(big_wav, ext="wav")
+        rec = akousma.new_akousma(
+            audio={"asset_id": "big_clip", "uri": uri, "content_hash": "sha256:" + hashlib.sha256(big_wav).hexdigest()},
+            originating_app="oida",
+            summary="large binary export",
+        )
+        rec["provenance"]["consent_status"] = "owned"
+        rid = store.put(rec)
+
+    def fake_post_bytes(server, endpoint, payload, *, accept="application/vnd.auditum+zip", timeout=600, max_response_bytes=64 * 1024 * 1024):
+        assert endpoint == "/akousmata/auditum/export?format=binary"
+        resp = owner.post(endpoint, json=payload, headers={"Accept": accept})
+        assert resp.status_code == 200, resp.text
+        assert len(resp.content) > 12 * 1024 * 1024
+        assert len(resp.content) <= max_response_bytes
+        return resp.content, {k.lower(): v for k, v in resp.headers.items()}
+
+    monkeypatch.setattr(akoe_cli, "post_bytes", fake_post_bytes)
+    out_file = tmp_path / "big-export.auditum"
+    akoe_cli.run_memory(Namespace(
+        action="export-auditum", query=rid, akousma_id=None, genesis_id=None, path=None,
+        output=str(out_file), projection="redacted", include_audio=True,
+        audience="research", authority=None, basis=None, verify_signatures=False,
+        import_akousma=False, limit=None, trace_id=None, server="http://127.0.0.1",
+    ))
+    exported = json.loads(capsys.readouterr().out)
+    assert exported["bytes"] > 12 * 1024 * 1024
+    assert out_file.is_file() and out_file.stat().st_size == exported["bytes"]
+    assert auditum.verify(out_file).ok
+
+
+def test_memory_rail_auditum_ui_safe_dom():
+    root = Path(__file__).resolve().parents[1]
+    html = (root / "oida/static/index.html").read_text(encoding="utf-8")
+    js = (root / "oida/static/app.js").read_text(encoding="utf-8")
+    owner_js = (root / "oida/static/owner.js").read_text(encoding="utf-8")
+
+    assert 'id="memoryAuditumProjection"' in html
+    assert '<option value="redacted" selected>redacted</option>' in html
+    assert '<option value="thin">' not in html
+    assert 'id="memoryAuditumAudience"' in html
+    assert 'id="memoryAuditumImport"' in html
+    assert 'id="memoryAuditumFile"' in html
+    assert 'id="memoryAuditumList"' in html
+    assert "/static/app.js?v=34" in html
+    assert "/static/owner.js?v=34" in html
+    assert "/static/styles.css?v=33" in html
+
+    assert "Array.isArray(result.records)" in js
+    assert '["auditum", "Export .auditum"]' in js
+    assert "application/vnd.auditum+zip" in js
+    assert "loadAuthorizedAudio" in js
+    assert "URL.createObjectURL(blob)" in js
+    assert "URL.revokeObjectURL" in js
+    assert 'new Set(["redacted", "absent", "full"])' in js
+    assert "workspaceBoundRead" in owner_js
+    assert '"/akousmata/auditum"' in owner_js
+    assert '"/akousmata/audio/"' in owner_js
+
+    for fn_name in ("exportAkousmaAuditum", "refreshAuditums", "importAuditumFile", "openAuditum", "loadAuthorizedAudio"):
+        start = js.index(f"function {fn_name}(")
+        end = js.index("\nasync function ", start + 1) if "\nasync function " in js[start + 1:] else js.index("\nfunction ", start + 1)
+        body = js[start:end]
+        assert "innerHTML" not in body, f"innerHTML found in {fn_name}"
+        assert "outerHTML" not in body, f"outerHTML found in {fn_name}"
+        assert "insertAdjacentHTML" not in body, f"insertAdjacentHTML found in {fn_name}"

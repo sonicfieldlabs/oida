@@ -13,31 +13,31 @@
     },
     {
       "distribution": "auditum",
-      "version": "0.2.0",
-      "wheel": "vendor/auditum-0.2.0-py3-none-any.whl",
-      "sha256": "92622f94a75f5d8b639e2a7984240ecb7439c1f20af52548dad3e423754714b0",
+      "version": "0.3.0",
+      "wheel": "vendor/auditum-0.3.0-py3-none-any.whl",
+      "sha256": "29e69767ebe1af2ed8db4a12cc3a78285fb93853dfe1d3076ff3df66d6f7161a",
       "source_repository": "auditum-record",
-      "base_commit": "14a2c3bd21be834d5c418ef98de3b68d9fc6ec49",
+      "base_commit": "d0cad903412b3f9d842379feab7f316a14b978bd",
       "build_state": "Unpublished offline wheel built from the committed source at base_commit.",
       "published": false
     },
     {
       "distribution": "akousma",
-      "version": "0.12.0",
-      "wheel": "vendor/akousma-0.12.0-py3-none-any.whl",
-      "sha256": "53add4fd0232c6e55b2603f2fda618262ddedc240a2587a23e7e00f61da9fcc3",
+      "version": "0.13.0",
+      "wheel": "vendor/akousma-0.13.0-py3-none-any.whl",
+      "sha256": "5bba80b85e3baff672f579933f4ebe19fec1187981c29a3f9fdc57dca5d9a080",
       "source_repository": "earworm",
-      "base_commit": "bd8b9d085384427c1bd50edbc045ab121b9cfa56",
+      "base_commit": "a682b1a23a11cb38a0b34e4908b87175e9c5060b",
       "build_state": "Unpublished offline wheel built from the committed source at base_commit.",
       "published": false
     },
     {
       "distribution": "akousmata",
-      "version": "0.11.0",
-      "wheel": "vendor/akousmata-0.11.0-py3-none-any.whl",
-      "sha256": "fa9b1999ad2e67c0f50c7372bcc398032592e1105bb544fcaf0bcc26a4aa0605",
+      "version": "0.12.0",
+      "wheel": "vendor/akousmata-0.12.0-py3-none-any.whl",
+      "sha256": "38ef2fecec49abc6640d6e49438d9555077323da5098d350a4814a72a9e5506a",
       "source_repository": "akousmata",
-      "base_commit": "bce75c6c7897d40cb73fa8042b19b543d87e39d7",
+      "base_commit": "3b5ee729fdd49c69da47c0ce6a3a1ad598db3d98",
       "build_state": "Unpublished offline wheel built from the committed source at base_commit.",
       "published": false
     }
