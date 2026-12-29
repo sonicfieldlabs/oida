@@ -1360,6 +1360,21 @@ def test_covenant_to_auditum_policy_and_unverified_policy_ref_fails_closed(owner
     assert "quiet_hours_utc" not in floating_pol["constraints"].get("media_policy", {})
     assert auditum.PolicyEnforcer([floating_pol]).check_input_window(occurred_at="2026-12-28T23:00:00Z")["allowed"]
 
+    # Floating equal endpoints (06:00-06:00, 00:00-00:00) denote full-day quiet in every TZ -> match Auditum across all 1,440 minutes.
+    for span in ("06:00-06:00", "00:00-00:00"):
+        eq_cov = parse_covenant(f"# floating equal {span}\n## rules\n- quiet hours: {span}\n")
+        eq_pol = eq_cov.to_auditum_policy()["policy"]
+        eq_engine = CovenantEngine(eq_cov)
+        eq_enforcer = auditum.PolicyEnforcer([eq_pol])
+        assert eq_pol["constraints"]["media_policy"]["quiet_hours_utc"] == [
+            {"start_hour": 0, "start_minute": 0, "end_hour": 0, "end_minute": 0}
+        ]
+        for minute_of_day in range(1440):
+            hh, mm = divmod(minute_of_day, 60)
+            st = time.struct_time((2026, 12, 28, hh, mm, 0, 0, 362, 0))
+            assert eq_engine.refuse_quiet_hours(now=st) is not None
+            assert eq_enforcer.check_input_window(occurred_at=f"2026-12-28T{hh:02d}:{mm:02d}:00Z")["allowed"] is False
+
     # Unmatched historical policy_ref MUST fail closed on non-local export and offer.
     with akousma.AkousmataStore() as store:
         unmatched_id = _covenant_dsp_record(store, register_covenant=False)["akousma_id"]

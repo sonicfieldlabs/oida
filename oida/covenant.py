@@ -339,6 +339,15 @@ class Covenant:
                 offset = args.get("utc_offset_minutes")
                 if isinstance(offset, int) and not isinstance(offset, bool):
                     quiet_ranges_utc.append(_quiet_hours_to_utc(sh, sm, eh, em, offset))
+                elif (sh * 60 + sm) % 1440 == (eh * 60 + em) % 1440:
+                    # Equal endpoints (including 00:00-24:00) denote a full-day quiet
+                    # window in every timezone, so enforce it faithfully in UTC too.
+                    quiet_ranges_utc.append(
+                        {"start_hour": 0, "start_minute": 0, "end_hour": 0, "end_minute": 0}
+                    )
+                    local_quiet_ranges.append(
+                        {"start": f"{sh:02d}:{sm:02d}", "end": f"{eh:02d}:{em:02d}", "timezone": "local"}
+                    )
                 else:
                     # Floating local clock time cannot be represented honestly as quiet_hours_utc.
                     local_quiet_ranges.append(
