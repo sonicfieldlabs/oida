@@ -44,6 +44,8 @@ function createOwnerSession(onChange) {
       throw new Error("Oída requests must stay on the connected owner.");
     }
     const owner = await check();
+    // A view may have been dismissed while the shared identity check was pending.
+    options.signal?.throwIfAborted?.();
     const headers = new Headers(options.headers);
     const method = (options.method || "GET").toUpperCase();
     const path = target.pathname;

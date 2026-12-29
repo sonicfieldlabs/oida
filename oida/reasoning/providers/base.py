@@ -124,10 +124,7 @@ class UrllibJsonTransport:
             merged.setdefault("Content-Type", "application/json")
         request = urllib.request.Request(url, data=body, headers=merged, method=method)
         try:
-            handlers: list[Any] = [_NoRedirectHandler()]
-            if endpoint_locality(url) == "local":
-                handlers.insert(0, urllib.request.ProxyHandler({}))
-            opener = urllib.request.build_opener(*handlers)
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
             with opener.open(request, timeout=timeout) as response:
                 raw = response.read(self.max_response_bytes + 1)
                 if len(raw) > self.max_response_bytes:

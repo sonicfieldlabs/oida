@@ -245,7 +245,8 @@ class Covenant:
         """
         import auditum
 
-        if isinstance(self.raw_text, str) and _POLICY_FENCE_RE.search(self.raw_text):
+        # Auditum ignores the BOM for fence matching but hashes the original UTF-8.
+        if isinstance(self.raw_text, str) and _POLICY_FENCE_RE.search(self.raw_text.removeprefix("\ufeff")):
             compiled = auditum.compile_listening_markdown(self.raw_text)
             auto_pid = f"policy:{compiled['source_document_sha256'][:16]}"
             if compiled["policy_id"] == auto_pid and self.id and not _fence_declares_policy_id(self.raw_text):
@@ -613,7 +614,8 @@ class CovenantEngine:
             else:
                 minutes = local_minutes
             start, end = sh * 60 + sm, eh * 60 + em
-            inside = start <= minutes < end if start <= end else (minutes >= start or minutes < end)
+            # Auditum defines equal endpoints as a full day of quiet.
+            inside = start <= minutes < end if start < end else (minutes >= start or minutes < end)
             if inside:
                 return str(rule["text"])
         return None
@@ -940,7 +942,7 @@ class CovenantStore:
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=".covenant-", suffix=".tmp", dir=str(path.parent))
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
                 handle.write(text)
             os.replace(tmp, path)
         except BaseException:
@@ -963,7 +965,8 @@ class CovenantStore:
     def read(self, name: str) -> str | None:
         with self._lock:
             path = self._path(name)
-            return path.read_text(encoding="utf-8") if path.exists() else None
+            # Preserve line endings and BOM for source hashes and commitment spans.
+            return path.read_bytes().decode("utf-8") if path.exists() else None
 
     def save(self, name: str, text: str) -> Covenant:
         parsed = parse_covenant(text, fallback_name=name)

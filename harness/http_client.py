@@ -12,7 +12,6 @@ from oida.reasoning.providers.base import (
     ProviderTransportError,
     UrllibJsonTransport,
     _NoRedirectHandler,
-    endpoint_locality,
     join_url,
     sanitize_error,
     validate_http_url,
@@ -107,10 +106,7 @@ def post_bytes(
         **paired,
     })
     request = urllib.request.Request(url, data=body, headers=merged, method="POST")
-    handlers: list[object] = [_NoRedirectHandler()]
-    if endpoint_locality(url) == "local":
-        handlers.insert(0, urllib.request.ProxyHandler({}))
-    opener = urllib.request.build_opener(*handlers)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
     try:
         with opener.open(request, timeout=timeout) as response:
             chunks = bytearray()

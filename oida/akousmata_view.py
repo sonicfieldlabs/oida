@@ -16,6 +16,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from .contracts import validate_auditum_projection
+
 try:
     from fastapi import Request as FastAPIRequest
 except ModuleNotFoundError:  # pragma: no cover - environment-dependent
@@ -298,7 +300,8 @@ def build_akousmata_router(preflight, *, covenant_store=None):
             body.setdefault("projection", "redacted")
             body.setdefault("include_audio", False)
             preflight("file", None, None, False)
-            with _store() as store:
+            # Media approvals must remain provisional until every archive passes.
+            with _store() as store, store.write_transaction():
                 if selector == "selections":
                     exported = export_auditum_passes(
                         store, selected, covenant_store=covenant_store, **body,
@@ -411,6 +414,8 @@ def build_akousmata_router(preflight, *, covenant_store=None):
         from akousmata_app.auditum_io import list_auditums
 
         try:
+            if projection is not None:
+                validate_auditum_projection(projection)
             with _store() as store:
                 return list_auditums(
                     store,

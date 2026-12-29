@@ -19,6 +19,7 @@ from oida.retention import may_retain
 from oida.accountable import listening_context_for_report, refusal_outcome
 from oida.akouo_skills import akouo_manifest, route_preset
 from oida.contracts import (
+    AUDITUM_PROJECTIONS,
     AudioDataRef,
     AudioSegment,
     AudioSourceDescriptor,
@@ -51,7 +52,7 @@ def _auditum_capability() -> dict[str, Any]:
             "spec_version": "v1.0-draft3",
             "package_version": auditum.__version__,
             "media_type": "application/vnd.auditum+zip",
-            "projections": ["full", "redacted", "absent"],
+            "projections": list(AUDITUM_PROJECTIONS),
             "default_projection": "redacted",
             "policy_schema": auditum.POLICY_SCHEMA,
             "reconstructability_gate": True,

@@ -8,6 +8,8 @@ from typing import Any
 from akousmata_app.auditum_io import export_auditum, import_auditum
 from akousmata_app.bundles import export_bundle, import_bundle
 
+from .contracts import validate_auditum_projection
+
 AUDITUM_PASSES_CONTRACT = "oida/auditum-passes/v1"
 
 
@@ -88,6 +90,7 @@ def export_projection(
     allow_unverified_external_policy: bool = False,
 ):
     """All Oída downloads and handoffs cross the local owner boundary."""
+    validate_auditum_projection(projection)
     if not isinstance(include_audio, bool):
         raise ValueError("include_audio must be a JSON boolean")
     if not isinstance(allow_unverified_external_policy, bool):

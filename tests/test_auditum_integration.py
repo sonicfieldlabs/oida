@@ -7,6 +7,8 @@ import hashlib
 import io
 import json
 import tempfile
+import time
+import urllib.request
 import wave
 from copy import deepcopy
 from pathlib import Path
@@ -400,13 +402,17 @@ def test_downloads_are_nonlocal_and_strict(owner, tmp_path):
         {"projection": "full", "strip_audiences": []}, {"selections": []},
     ):
         assert owner.post(path, json={"akousma_id": rid, **fields}).status_code == 400
-    for projection in ("redacted", "absent", "thin"):
+    for projection in ("thin", "unknown"):
+        for response in (
+            owner.post(path, json={"akousma_id": rid, "projection": projection}),
+            owner.get("/akousmata/auditum", params={"projection": projection}),
+        ):
+            assert response.status_code == 400
+            assert response.json()["detail"] == "projection must be one of full, redacted, absent"
+    for projection in ("redacted", "absent"):
         response = owner.post(path, json={
             "akousma_id": rid, "projection": projection, "strip_audiences": [],
         })
-        if projection == "thin" and response.status_code == 400:
-            assert "resolver" in response.text.lower() or "thin" in response.text.lower()
-            continue
         assert response.status_code == 200, response.text
         archive = tmp_path / "public.auditum"
         archive.write_bytes(base64.b64decode(response.json()["archive_base64"]))
@@ -673,6 +679,52 @@ def _owned_audio(store):
     record["created_at"] = "2020-01-01T00:00:00Z"
     record["provenance"]["consent_status"] = "owned"
     return record
+
+
+@pytest.mark.parametrize("mode", ["binary", "json", "offer"])
+def test_refused_export_leaves_no_media_approval(owner, mode):
+    with akousma.AkousmataStore() as store:
+        rid = store.put(_owned_audio(store))
+    options = dict(projection="redacted", include_audio=True, media_release_audience="research")
+    if mode == "offer":
+        path = "/owner/exchange/auditum-offer"
+        options.update(record_id=rid, recipient_id="research", permission_ref="owner", idempotency_key="handoff")
+    else:
+        path = f"/akousmata/auditum/export?format={mode}"
+        options.update(akousma_id=rid)
+
+    assert owner.put("/covenant", json=dict(name="retain", text="- do not retain: raw audio", activate=True)).is_success
+    refused = owner.post(path, json=options)
+    assert refused.status_code == 423 and "raw-audio" in refused.text
+    with akousma.AkousmataStore() as store:
+        assert store.conn.execute("SELECT count(*) FROM auditum_approvals").fetchone()[0] == 0
+
+    assert owner.put("/covenant", json=dict(name="allow", text="# Allow", activate=True)).is_success
+    assert owner.post(path, json=options).is_success
+    with akousma.AkousmataStore() as store:
+        assert store.conn.execute("SELECT count(*) FROM auditum_approvals").fetchone()[0] == 1
+
+
+def test_refused_second_pass_rolls_back_whole_export(owner):
+    cached = json.loads((Path(__file__).parent / "fixtures/sources/cached-listening.json").read_text())
+    selections = []
+    with akousma.AkousmataStore() as store:
+        for with_location in (False, True):
+            record = _owned_audio(store)
+            record["auditum"] = deepcopy(cached["auditum"])
+            if with_location:
+                record["extensions"]["capture"] = {"location_label": "retained-place"}
+            selections.append({
+                "record_ref": store.put(record),
+                "listening_ref": record["auditum"]["listenings"][0]["listening_id"],
+            })
+    assert owner.put("/covenant", json=dict(name="retain", text="- do not retain: location", activate=True)).is_success
+    response = owner.post("/akousmata/auditum/export", json=dict(
+        selections=selections, projection="redacted", include_audio=True, media_release_audience="research",
+    ))
+    assert response.status_code == 423 and "location" in response.text
+    with akousma.AkousmataStore() as store:
+        assert store.conn.execute("SELECT count(*) FROM auditum_approvals").fetchone()[0] == 0
 
 
 def test_download_and_offer_recheck_recipient_withdrawal(owner, tmp_path):
@@ -1169,6 +1221,39 @@ def test_draft2_embeddings_observation_metadata_and_similar_auditum(owner, tmp_p
     assert owner.get(f"/akousmata/auditum/sha256:{'0' * 64}/similar").status_code == 404
 
 
+def test_equal_quiet_hours_refuse_every_minute_like_auditum():
+    from oida.covenant import CovenantEngine, parse_covenant
+
+    covenant = parse_covenant("- quiet hours: 06:00-06:00 UTC\n")
+    engine = CovenantEngine(covenant)
+    enforcer = auditum.PolicyEnforcer([covenant.to_auditum_policy()])
+    for minute in range(24 * 60):
+        now = time.gmtime(minute * 60)
+        timestamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", now)
+        assert enforcer.check_input_window(occurred_at=timestamp)["allowed"] is False, timestamp
+        assert engine.refuse_quiet_hours(now=now) is not None, timestamp
+
+
+@pytest.mark.parametrize(("grammar", "key"), [("auditum-policy-v1", "policy_id"), ("listening-controls-v1", "profile_id")])
+def test_bom_fenced_policy_preserves_id_and_source_bytes(tmp_path, grammar, key):
+    from oida.covenant import CovenantStore
+
+    text = (
+        f"\ufeff```{grammar}\r\n{key}: rain/1\r\n"
+        "feature_policy:\r\n  forbid_reconstructable_features: true\r\n"
+        "```\r\nListen to the rain.\r\n"
+    )
+    expected = auditum.compile_listening_markdown(text.encode("utf-8"))
+    store = CovenantStore(tmp_path)
+    saved = store.save("outer", text)
+    assert saved.to_auditum_policy() == expected
+    store.activate("outer")
+    loaded = store.active()
+    assert loaded.sha256 == expected["source_document_sha256"] == hashlib.sha256(text.encode()).hexdigest()
+    assert loaded.to_auditum_policy() == expected
+    assert expected["policy_id"] == "rain/1"
+
+
 def test_covenant_to_auditum_policy_and_unverified_policy_ref_fails_closed(owner):
     from oida.covenant import parse_covenant
 
@@ -1250,7 +1335,6 @@ def test_covenant_to_auditum_policy_and_unverified_policy_ref_fails_closed(owner
 
     # Explicit fixed-offset quiet hours (e.g. Bogota -05:00) convert accurately to UTC
     # and match runtime refuse_quiet_hours() decisions.
-    import time as _time
     bogota_cov = parse_covenant("# bogota\n## rules\n- quiet hours: 22:00-06:00 -05:00\n")
     bogota_pol = bogota_cov.to_auditum_policy()["policy"]
     assert bogota_pol["constraints"]["media_policy"]["quiet_hours_utc"] == [
@@ -1260,12 +1344,12 @@ def test_covenant_to_auditum_policy_and_unverified_policy_ref_fails_closed(owner
     enforcer = auditum.PolicyEnforcer([bogota_pol])
     bogota_engine = CovenantEngine(bogota_cov)
     # 08:00Z == 03:00 in Bogota (-05:00) -> inside quiet hours!
-    t_03_bog = _time.struct_time((2026, 12, 29, 8, 0, 0, 1, 363, 0))
+    t_03_bog = time.struct_time((2026, 12, 29, 8, 0, 0, 1, 363, 0))
     assert not enforcer.check_input_window(occurred_at="2026-12-29T08:00:00Z")["allowed"]
     with patch("time.mktime", lambda s: 1798531200):  # 2026-12-29T08:00:00Z
         assert bogota_engine.refuse_quiet_hours(now=t_03_bog) is not None
     # 23:00Z == 18:00 in Bogota (-05:00) -> outside quiet hours!
-    t_18_bog = _time.struct_time((2026, 12, 28, 23, 0, 0, 0, 362, 0))
+    t_18_bog = time.struct_time((2026, 12, 28, 23, 0, 0, 0, 362, 0))
     assert enforcer.check_input_window(occurred_at="2026-12-28T23:00:00Z")["allowed"]
     with patch("time.mktime", lambda s: 1798498800):  # 2026-12-28T23:00:00Z
         assert bogota_engine.refuse_quiet_hours(now=t_18_bog) is None
@@ -1650,6 +1734,14 @@ def test_capabilities_advertise_auditum_draft3(owner):
     assert exch["reconstructability_gate"] is True
     assert exch["projections"] == ["full", "redacted", "absent"]
     assert "thin" not in exch["projections"]
+    schemas = owner.app.openapi()["components"]["schemas"]
+    for model in ("AuditumOfferRequest", "AuditumExchangePacket"):
+        assert schemas[model]["properties"]["projection"]["enum"] == exch["projections"]
+    for route in ("offer", "receive"):
+        response = owner.post(f"/owner/exchange/auditum-{route}", json={"projection": "thin"})
+        assert response.status_code == 422
+        errors = [e for e in response.json()["detail"] if e["loc"][-1] == "projection"]
+        assert len(errors) == 1 and "thin" not in errors[0]["msg"]
     assert exch["endpoints"]["media"] == "/akousmata/auditum/{genesis_id}/media/{media_id}"
 
     gw = owner.get("/gateway").json()
@@ -1659,6 +1751,37 @@ def test_capabilities_advertise_auditum_draft3(owner):
     assert gw["auditum"]["projections"] == ["full", "redacted", "absent"]
     assert "thin" not in gw["auditum"]["projections"]
     assert gw["auditum"]["reconstructability_gate"] is True
+
+
+@pytest.mark.parametrize("server", ["http://localhost", "https://owner.example"])
+def test_owner_http_requests_are_direct_and_do_not_redirect(monkeypatch, server):
+    from harness import http_client
+
+    monkeypatch.setattr(http_client, "_owners", {})
+    monkeypatch.setattr(http_client, "workspace_id", lambda: None)
+    monkeypatch.setattr(http_client, "workspace_generation", lambda: None)
+    monkeypatch.setattr(http_client, "_compat_env", lambda *args: None)
+    monkeypatch.setattr(urllib.request, "getproxies", lambda: pytest.fail("inherited environment proxies"))
+    calls = []
+
+    def fake_open(opener, request, *, timeout):
+        assert any(isinstance(h, http_client._NoRedirectHandler) for h in opener.handlers)
+        calls.append(request.selector)
+        if request.selector == "/owner/identity":
+            data = json.dumps(dict(contract="centaur/owner-identity/v1", mode="legacy",
+                                   owner="oida", binding="a" * 64)).encode()
+        else:
+            data = b"archive" if request.selector == "/binary" else b"{}"
+        response = io.BytesIO(data)
+        response.status = 200
+        response.headers = {}
+        return response
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", fake_open)
+    assert http_client.post_bytes(server, "/binary", {}) == (b"archive", {})
+    assert http_client.post_json(server, "/json", {}) == {}
+    assert http_client.get_json(server, "/health") == {}
+    assert calls == ["/owner/identity", "/binary", "/owner/identity", "/json", "/health"]
 
 
 def test_memory_cli_auditum_commands(owner, tmp_path, monkeypatch, capsys):
@@ -1780,8 +1903,8 @@ def test_memory_rail_auditum_ui_safe_dom():
     assert 'id="memoryAuditumImport"' in html
     assert 'id="memoryAuditumFile"' in html
     assert 'id="memoryAuditumList"' in html
-    assert "/static/app.js?v=33" in html
-    assert "/static/owner.js?v=33" in html
+    assert "/static/app.js?v=34" in html
+    assert "/static/owner.js?v=34" in html
     assert "/static/styles.css?v=33" in html
 
     assert "Array.isArray(result.records)" in js

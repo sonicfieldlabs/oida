@@ -256,7 +256,7 @@ async function fetchJson(url, options) {
   try {
     response = await ownerSession.request(url, options);
   } catch (error) {
-    logActivity(`${options?.method || "GET"} ${url} — ${error.message}`, "error");
+    if (!options?.signal?.aborted) logActivity(`${options?.method || "GET"} ${url} — ${error.message}`, "error");
     throw error;
   }
   if (!response.ok) {
@@ -270,7 +270,7 @@ async function fetchJson(url, options) {
     } catch (_) { /* keep status */ }
     const error = new Error(detail);
     error.status = response.status;
-    logActivity(`${options?.method || "GET"} ${url} — ${response.status} ${detail}`, "error");
+    if (!options?.signal?.aborted) logActivity(`${options?.method || "GET"} ${url} — ${response.status} ${detail}`, "error");
     throw error;
   }
   const result = await response.json();
@@ -2368,9 +2368,10 @@ function renderBreakdown(groups, event) {
 
 async function openRelatedTrace(traceId) {
   if (!traceId) return;
-  closeConversation();
+  const view = beginMemoryView("Loading related listening…");
   try {
-    const data = await fetchJson(`/memory/trace/${encodeURIComponent(traceId)}`);
+    const data = await fetchJson(`/memory/trace/${encodeURIComponent(traceId)}`, {signal: view.controller.signal});
+    if (!isCurrentMemoryView(view)) return;
     const trace = data.trace || {};
     const short = trace.summaries?.short || trace.summaries?.detailed || "No written summary.";
     akousmataUi.title.textContent = trace.title || "Related listening";
@@ -2379,11 +2380,10 @@ async function openRelatedTrace(traceId) {
       `<section class="memory-block"><div class="memory-kicker">Listening</div><p>${escapeHtml(short)}</p></section>`,
       (trace.tags || []).length ? `<section class="memory-block"><div class="memory-kicker">Tags</div><p>${trace.tags.map((tag) => `#${escapeHtml(tag)}`).join(" · ")}</p></section>` : "",
     ].join("");
-    akousmataUi.modal.hidden = false;
   } catch (error) {
+    if (!isCurrentMemoryView(view)) return;
     akousmataUi.title.textContent = "Related listening unavailable";
     akousmataUi.detail.innerHTML = `<p class="empty-note">${escapeHtml(error.message)}</p>`;
-    akousmataUi.modal.hidden = false;
   }
 }
 
@@ -3045,9 +3045,8 @@ ui.newSession.addEventListener("click", async (interaction) => {
 const MAX_AUDITUM_IMPORT_BYTES = 64 * 1024 * 1024;
 const ALLOWED_AUDITUM_PROJECTIONS = new Set(["redacted", "absent", "full"]);
 const ALLOWED_AUDITUM_AUDIENCES = new Set(["", "public", "research", "owner", "local"]);
-let activeMemoryAudioUrls = [];
-let memoryAudioLoadToken = 0;
-let activeAuditumGenesisId = null;
+let memoryViewToken = 0;
+let activeMemoryView = null;
 
 function selectedAuditumProjection() {
   const value = ui.memoryAuditumProjection?.value || "redacted";
@@ -3059,44 +3058,63 @@ function selectedAuditumAudience() {
   return ALLOWED_AUDITUM_AUDIENCES.has(value) ? value : "";
 }
 
-function clearMemoryAudioUrls() {
-  memoryAudioLoadToken += 1;
-  while (activeMemoryAudioUrls.length) {
-    URL.revokeObjectURL(activeMemoryAudioUrls.pop());
-  }
+function closeMemoryView() {
+  if (akousmataUi.modal) akousmataUi.modal.hidden = true;
+  if (!activeMemoryView) return;
+  activeMemoryView.controller.abort();
+  akousmataUi.detail.querySelectorAll("audio").forEach(audio => audio.pause());
+  akousmataUi.detail.replaceChildren();
+  activeMemoryView.audioUrls.forEach(url => URL.revokeObjectURL(url));
+  activeMemoryView = null;
 }
 
-async function loadAuthorizedAudio(container, audioEl, rawUrl, token) {
+function beginMemoryView(title, genesisId = null) {
+  closeConversation();
+  closeMemoryView();
+  activeMemoryView = {
+    token: ++memoryViewToken,
+    genesisId,
+    audience: genesisId ? selectedAuditumAudience() : null,
+    controller: new AbortController(),
+    audioUrls: [],
+  };
+  // The audience selector must be live even while the first inspection is pending.
+  akousmataUi.title.textContent = title;
+  akousmataUi.modal.hidden = false;
+  return activeMemoryView;
+}
+
+function isCurrentMemoryView(view) {
+  return view.token === activeMemoryView?.token && !akousmataUi.modal.hidden &&
+    (view.audience === null || view.audience === selectedAuditumAudience());
+}
+
+async function loadAuthorizedAudio(container, audioEl, rawUrl, view) {
   const safeUrl = safeAuditumMediaUrl(rawUrl);
-  if (!safeUrl) return;
+  if (!safeUrl || !isCurrentMemoryView(view)) return;
   try {
-    const response = await ownerSession.request(safeUrl);
+    const response = await ownerSession.request(safeUrl, {signal: view.controller.signal});
+    if (!isCurrentMemoryView(view)) return;
     if (!response.ok) {
-      if (token === memoryAudioLoadToken) {
-        const note = document.createElement("p");
-        note.className = "empty-note";
-        note.textContent = `Audio unavailable (HTTP ${response.status}).`;
-        container.appendChild(note);
-        audioEl.remove();
-      }
+      const note = document.createElement("p");
+      note.className = "empty-note";
+      note.textContent = `Audio unavailable (HTTP ${response.status}).`;
+      container.appendChild(note);
+      audioEl.remove();
       return;
     }
     const blob = await response.blob();
+    if (!isCurrentMemoryView(view)) return;
     const blobUrl = URL.createObjectURL(blob);
-    if (token !== memoryAudioLoadToken) {
-      URL.revokeObjectURL(blobUrl);
-      return;
-    }
-    activeMemoryAudioUrls.push(blobUrl);
+    view.audioUrls.push(blobUrl);
     audioEl.src = blobUrl;
   } catch (error) {
-    if (token === memoryAudioLoadToken) {
-      const note = document.createElement("p");
-      note.className = "empty-note";
-      note.textContent = `Audio unavailable: ${error.message || error}`;
-      container.appendChild(note);
-      audioEl.remove();
-    }
+    if (!isCurrentMemoryView(view)) return;
+    const note = document.createElement("p");
+    note.className = "empty-note";
+    note.textContent = `Audio unavailable: ${error.message || error}`;
+    container.appendChild(note);
+    audioEl.remove();
   }
 }
 
@@ -3238,17 +3256,14 @@ function makeMemoryBlock(kickerText) {
 }
 
 async function openAuditum(genesisId) {
-  closeConversation();
-  clearMemoryAudioUrls();
-  const loadToken = memoryAudioLoadToken;
-  activeAuditumGenesisId = genesisId;
-  const audience = selectedAuditumAudience();
+  const view = beginMemoryView("Loading archive…", genesisId);
+  const {audience} = view;
   const inspectUrl = audience
     ? `/akousmata/auditum/${encodeURIComponent(genesisId)}?audience=${encodeURIComponent(audience)}`
     : `/akousmata/auditum/${encodeURIComponent(genesisId)}`;
   try {
-    const data = await fetchJson(inspectUrl);
-    if (loadToken !== memoryAudioLoadToken) return;
+    const data = await fetchJson(inspectUrl, {signal: view.controller.signal});
+    if (!isCurrentMemoryView(view)) return;
     akousmataUi.title.textContent = data.akousma_id || data.genesis_id || "Auditum archive";
     akousmataUi.detail.replaceChildren();
 
@@ -3342,21 +3357,19 @@ async function openAuditum(genesisId) {
           audioEl.controls = true;
           audioEl.style.width = "100%";
           mediaBlock.appendChild(audioEl);
-          loadAuthorizedAudio(mediaBlock, audioEl, safeUrl, loadToken);
+          loadAuthorizedAudio(mediaBlock, audioEl, safeUrl, view);
         }
       });
       akousmataUi.detail.appendChild(mediaBlock);
     }
-
-    akousmataUi.modal.hidden = false;
   } catch (error) {
+    if (!isCurrentMemoryView(view)) return;
     akousmataUi.title.textContent = "Archive unavailable";
     akousmataUi.detail.replaceChildren();
     const note = document.createElement("p");
     note.className = "empty-note";
     note.textContent = String(error.message || error);
     akousmataUi.detail.appendChild(note);
-    akousmataUi.modal.hidden = false;
   }
 }
 
@@ -3510,8 +3523,8 @@ if (ui.memoryAuditumProjection) {
 }
 if (ui.memoryAuditumAudience) {
   ui.memoryAuditumAudience.addEventListener("change", () => {
-    if (akousmataUi.modal && !akousmataUi.modal.hidden && activeAuditumGenesisId) {
-      openAuditum(activeAuditumGenesisId);
+    if (activeMemoryView?.genesisId && !akousmataUi.modal.hidden) {
+      openAuditum(activeMemoryView.genesisId);
     }
   });
 }
@@ -3533,20 +3546,15 @@ const akousmataUi = {
 };
 
 function showListeningView() {
-  activeAuditumGenesisId = null;
-  clearMemoryAudioUrls();
-  if (akousmataUi.modal) akousmataUi.modal.hidden = true;
+  closeMemoryView();
   closeConversation();
 }
 
 async function openAkousma(akousmaId) {
-  closeConversation();
-  activeAuditumGenesisId = null;
-  clearMemoryAudioUrls();
-  const loadToken = memoryAudioLoadToken;
+  const view = beginMemoryView("Loading memory…");
   try {
-    const data = await fetchJson(`/akousmata/records/${encodeURIComponent(akousmaId)}`);
-    if (loadToken !== memoryAudioLoadToken) return;
+    const data = await fetchJson(`/akousmata/records/${encodeURIComponent(akousmaId)}`, {signal: view.controller.signal});
+    if (!isCurrentMemoryView(view)) return;
     const record = data.record;
     akousmataUi.title.textContent = data.summary || akousmaId;
     const rows = [];
@@ -3584,7 +3592,7 @@ async function openAkousma(akousmaId) {
       const firstBlock = akousmataUi.detail.querySelector(".memory-block");
       if (firstBlock) akousmataUi.detail.insertBefore(audioSection, firstBlock);
       else akousmataUi.detail.appendChild(audioSection);
-      loadAuthorizedAudio(audioSection, audioEl, `/akousmata/audio/${encodeURIComponent(akousmaId)}`, loadToken);
+      loadAuthorizedAudio(audioSection, audioEl, `/akousmata/audio/${encodeURIComponent(akousmaId)}`, view);
     }
     const exportBar = document.createElement("div");
     exportBar.className = "memory-actions";
@@ -3618,11 +3626,10 @@ async function openAkousma(akousmaId) {
         }
       });
     });
-    akousmataUi.modal.hidden = false;
   } catch (error) {
+    if (!isCurrentMemoryView(view)) return;
     akousmataUi.title.textContent = "Memory unavailable";
     akousmataUi.detail.innerHTML = `<p class="empty-note">${escapeHtml(error.message)}</p>`;
-    akousmataUi.modal.hidden = false;
   }
 }
 
@@ -5202,7 +5209,7 @@ async function openConversation(event = state.lastEvent) {
     state.conversationTurns = existing?.turns || [];
     state.conversationDraftAnswer = "";
   }
-  if (akousmataUi.modal) akousmataUi.modal.hidden = true;
+  closeMemoryView();
   ui.conversationTitle.textContent = "Ask about this listening";
   ui.conversationAnchor.textContent = event.aggregate?.title || event.id || "Listening result";
   ui.conversationPanel.hidden = false;
